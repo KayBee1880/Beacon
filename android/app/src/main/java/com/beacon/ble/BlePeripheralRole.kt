@@ -53,6 +53,14 @@ class BlePeripheralRole(
     // before every notify attempt (see sendToDevice below).
     private val subscribedDeviceAddresses = ConcurrentHashMap.newKeySet<String>()
 
+    // D-072: Android tracks only one in-flight addService per GATT server, so services are
+    // registered one at a time, each only after the previous one's onServiceAdded, and
+    // advertising waits until the last one is in. start() runs on the main thread and
+    // onServiceAdded on a Binder thread, hence the lock.
+    private val serviceSetupLock = Any()
+    private val pendingServices = ArrayDeque<BluetoothGattService>()
+    private var pendingAdvertisement: Pair<AdvertiseSettings, AdvertiseData>? = null
+
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             BeaconLog.w(TAG, "Advertising failed to start, error code $errorCode")
@@ -60,6 +68,31 @@ class BlePeripheralRole(
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            val next: BluetoothGattService?
+            val advertisement: Pair<AdvertiseSettings, AdvertiseData>?
+            synchronized(serviceSetupLock) {
+                // Not the service we're waiting on: a late callback from a server stop()
+                // already closed (stop() empties the queue), nothing to advance.
+                if (pendingServices.firstOrNull()?.uuid != service.uuid) return
+                pendingServices.removeFirst()
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    pendingServices.clear()
+                    pendingAdvertisement = null
+                    BeaconLog.w(TAG, "GATT service ${service.uuid} failed to register, status $status; not advertising")
+                    return
+                }
+                next = pendingServices.firstOrNull()
+                advertisement = if (next == null) pendingAdvertisement.also { pendingAdvertisement = null } else null
+            }
+            if (next != null) {
+                addServiceOrAbort(next)
+            } else if (advertisement != null) {
+                BeaconLog.d(TAG, "All GATT services registered; starting advertising")
+                advertiser?.startAdvertising(advertisement.first, advertisement.second, advertiseCallback)
+            }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 subscribedDeviceAddresses.remove(device.address)
@@ -154,12 +187,9 @@ class BlePeripheralRole(
             sendToDevice = ::sendToDevice
         )
 
-        gattServer = bluetoothManager.openGattServer(context, gattServerCallback)?.apply {
-            addService(buildIdentityService())
-            val messagingService = buildMessagingService()
-            addService(messagingService)
-            txCharacteristic = messagingService.getCharacteristic(BeaconGattProfile.TX_CHARACTERISTIC_UUID)
-        }
+        val identityService = buildIdentityService()
+        val messagingService = buildMessagingService()
+        txCharacteristic = messagingService.getCharacteristic(BeaconGattProfile.TX_CHARACTERISTIC_UUID)
 
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
@@ -173,10 +203,44 @@ class BlePeripheralRole(
             .build()
 
         advertiser = bluetoothManager.adapter?.bluetoothLeAdvertiser
-        advertiser?.startAdvertising(settings, data, advertiseCallback)
+
+        // Queue first, then open: onServiceAdded must find both the services and the
+        // advertisement already waiting. Advertising itself starts from onServiceAdded.
+        synchronized(serviceSetupLock) {
+            pendingServices.clear()
+            pendingServices.addLast(identityService)
+            pendingServices.addLast(messagingService)
+            pendingAdvertisement = settings to data
+        }
+        gattServer = bluetoothManager.openGattServer(context, gattServerCallback)
+        if (gattServer == null) {
+            synchronized(serviceSetupLock) {
+                pendingServices.clear()
+                pendingAdvertisement = null
+            }
+            BeaconLog.w(TAG, "openGattServer returned null; not advertising")
+            return
+        }
+        addServiceOrAbort(identityService)
+    }
+
+    // addService returning false means the request never reached the stack, so no
+    // onServiceAdded will follow: abandon the rest of the setup rather than wait forever.
+    private fun addServiceOrAbort(service: BluetoothGattService) {
+        if (gattServer?.addService(service) != true) {
+            synchronized(serviceSetupLock) {
+                pendingServices.clear()
+                pendingAdvertisement = null
+            }
+            BeaconLog.w(TAG, "addService(${service.uuid}) was rejected; not advertising")
+        }
     }
 
     fun stop() {
+        synchronized(serviceSetupLock) {
+            pendingServices.clear()
+            pendingAdvertisement = null
+        }
         advertiser?.stopAdvertising(advertiseCallback)
         advertiser = null
         gattServer?.close()
