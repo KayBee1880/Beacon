@@ -18,6 +18,10 @@
     <!-- Milestone 7 (docs/08 §8): Wi-Fi Direct bulk transport. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- D-079: needed to open any socket at all, including the phone-to-phone one over a
+         Wi-Fi Direct group. Without it ServerSocket/Socket fail with EPERM. Beacon still
+         never contacts a server; nothing here reaches beyond the two phones' own group. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation"
@@ -42,6 +46,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- D-083: tap-to-open for attachments. Hands the chosen viewer app a temporary,
+             read-only link to that one file; not exported, so no app can ask for one. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/attachment_paths" />
+        </provider>
     </application>
 
 </manifest>

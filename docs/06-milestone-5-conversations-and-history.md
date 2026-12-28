@@ -55,6 +55,10 @@ Not yet built: any screen that lists conversations at all, and a way to navigate
 - **Deleting or archiving conversations.** No user-facing way to remove a conversation exists yet; not required by the roadmap's "persisted, viewable" framing for this milestone.
 - **Search across conversations/messages.** A real feature, not needed for the base "can you see your conversation history" requirement this milestone exists to satisfy.
 
+## 5a. Real-device finding, 2026-12-28: seeing a peer again deleted its conversation
+
+On the first two-phone chat test, the S22 crashed every time Send was tapped (`FOREIGN KEY constraint failed` inserting a message). `PeerDao.upsert` used `@Insert(onConflict = REPLACE)`, which SQLite carries out as delete-then-insert, and `Conversation` references `Peer` with `ON DELETE CASCADE`. So each time discovery saw a known peer again, that peer's conversation and its whole message history were deleted, and `ChatScreen`'s next insert pointed at a conversation that no longer existed. This milestone's promise, history that persists, was being broken by Milestone 2's peer bookkeeping the moment two real devices kept seeing each other. **Fixed (D-076):** peers are now saved update-then-insert, so an existing row is updated in place and nothing cascades. Room's `@Upsert` was tried first and rejected when the new instrumented test failed on the phone: it recognises a conflict by Android's own `SQLiteConstraintException`, and SQLCipher throws a different class with the same name. The test, which saves a peer again through the real repository path on a real encrypted database and checks its conversation and messages survive, now guards both mistakes.
+
 ## 6. Next step
 
 Implement `ConversationsScreen` (combine `ConversationRepository`/`PeerRepository`, render a `LazyColumn` of name + timestamp rows), add `TopLevelTab` and the `NavigationBar` to `BeaconApp`, and wire tapping a conversation row to the same `selectedPeer` state `PeerDiscoveryScreen` already uses to open `ChatScreen`. Ready to start on that?

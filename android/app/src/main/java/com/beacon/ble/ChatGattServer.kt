@@ -33,7 +33,9 @@ class ChatGattServer(
     private val messageRepository: MessageRepository,
     private val peerRepository: PeerRepository,
     private val relayEnvelopeRepository: RelayEnvelopeRepository,
-    private val resolvedIdentityByDeviceAddress: () -> Map<String, String>,
+    // D-073: every identity key this device's own discovery has resolved, regardless of
+    // the BLE address it was seen at; see HandshakeIdentity.
+    private val resolvedIdentityPublicKeys: () -> Collection<String>,
     private val scope: CoroutineScope,
     private val sendToDevice: (device: BluetoothDevice, bytes: ByteArray) -> Unit
 ) {
@@ -70,12 +72,15 @@ class ChatGattServer(
         sessionsByDeviceAddress.remove(device.address)
     }
 
-    // D-018: the only source of truth for "who is this" is ambient discovery's already
-    // resolved mapping, never anything the connecting device claims in the frame itself.
+    // D-073 (replacing D-018's address lookup): the frame names who it claims to be, and
+    // that claim is accepted only for a key this device's own discovery already resolved;
+    // the signature check below is what proves the claim. The address is used only to
+    // route replies on this connection, never to decide identity: real phones connect
+    // from a different address than they advertise from.
     private fun handleHandshake(device: BluetoothDevice, frame: ChatFrame.Handshake) {
-        val peerPublicKey = resolvedIdentityByDeviceAddress()[device.address]
+        val peerPublicKey = HandshakeIdentity.acceptedKey(frame.identityPublicKey, resolvedIdentityPublicKeys())
         if (peerPublicKey == null) {
-            BeaconLog.w(TAG, "Handshake from ${device.address}, but no resolved identity yet, failing per docs/04 §6")
+            BeaconLog.w(TAG, "Handshake from ${device.address} claims an identity this device hasn't discovered, failing per docs/04 §6")
             return
         }
 
@@ -105,7 +110,7 @@ class ChatGattServer(
         sessionsByDeviceAddress[device.address] = Session(sessionKey, peerPublicKey, relayGossipSession)
 
         val ourSignature = cryptoService.signEphemeralPublicKey(identity.keystoreAlias, ourEphemeralKeyPair.public)
-        val response = ChatFrame.Handshake(ourEphemeralKeyPair.public.encoded, ourSignature)
+        val response = ChatFrame.Handshake(ourEphemeralKeyPair.public.encoded, ourSignature, identity.publicKey)
         sendToDevice(device, response.encode())
 
         // docs/07 §8: symmetric with ChatConnection's own post-READY gossip kickoff.
@@ -130,8 +135,9 @@ class ChatGattServer(
     }
 
     // D-043: auto-accept, no user prompt, the same trust posture the app already takes
-    // for incoming text messages (never a confirmation dialog); the only reason to
-    // decline is this device having no usable Wi-Fi Direct address at all (docs/08 §3).
+    // for incoming text messages (never a confirmation dialog). D-078: accepting means
+    // hosting a Wi-Fi Direct group first and answering with its credentials; the only
+    // reason to decline is this device being unable to host one.
     private fun handleAttachmentOffer(device: BluetoothDevice, frame: ChatFrame.EncryptedAttachmentOffer) {
         val session = sessionsByDeviceAddress[device.address] ?: run {
             BeaconLog.w(TAG, "Attachment offer from ${device.address} with no completed handshake, dropping")
@@ -157,13 +163,13 @@ class ChatGattServer(
             )
 
             val wifiDirectFileTransfer = WifiDirectFileTransfer(context)
-            val myWifiAddress = wifiDirectFileTransfer.getLocalDeviceAddress()
+            val group = wifiDirectFileTransfer.hostGroup()
 
-            val response = AttachmentResponse(offer.messageId, myWifiAddress != null, myWifiAddress)
+            val response = AttachmentResponse(offer.messageId, group != null, group)
             val responsePayload = cryptoService.encrypt(session.sessionKey, AttachmentFramePlaintext.encodeResponse(response))
             sendToDevice(device, ChatFrame.EncryptedAttachmentResponse(responsePayload).encode())
 
-            if (myWifiAddress == null) {
+            if (group == null) {
                 messageRepository.markAttachmentState(message, AttachmentState.FAILED)
                 return@launch
             }

@@ -16,10 +16,19 @@ class PeerRepository(private val peerDao: PeerDao) {
     // never satisfies PeerDiscoveryScreen's nearby grace-period check (docs/03 §6): being
     // known through the mesh must never make someone show up as physically nearby. If
     // this peer is already on file (met directly, or via an earlier relay), this is a
-    // no-op, recordSeen's own upsert is what keeps a genuinely live row current.
+    // no-op, recordSeen's own save is what keeps a genuinely live row current.
     suspend fun recordKnownFromRelay(peerId: String, displayName: String) {
         if (peerDao.get(peerId) != null) return
-        peerDao.upsert(Peer(id = peerId, displayName = displayName, firstSeenAt = 0L, lastSeenAt = 0L))
+        // insert's IGNORE also covers a direct resolve saving this peer in between.
+        peerDao.insert(Peer(id = peerId, displayName = displayName, firstSeenAt = 0L, lastSeenAt = 0L))
+    }
+
+    // D-075: a still-in-range peer seen again by advertisement only, with no new resolve:
+    // only lastSeenAt moves. A no-op for a peer not on file, since only a full resolve
+    // (recordSeen, below) may create a row.
+    suspend fun markSeen(publicKey: String, seenAt: Long) {
+        val existing = peerDao.get(publicKey) ?: return
+        peerDao.update(existing.copy(lastSeenAt = seenAt))
     }
 
     // encryptionPublicKey is already verified by the time this is called (D-030,
@@ -33,7 +42,7 @@ class PeerRepository(private val peerDao: PeerDao) {
         encryptionPublicKey: String? = null
     ) {
         val existing = peerDao.get(publicKey)
-        peerDao.upsert(
+        save(
             Peer(
                 id = publicKey,
                 displayName = displayName,
@@ -42,5 +51,12 @@ class PeerRepository(private val peerDao: PeerDao) {
                 encryptionPublicKey = encryptionPublicKey ?: existing?.encryptionPublicKey
             )
         )
+    }
+
+    // D-076: update in place if the peer exists, insert otherwise. Never REPLACE, whose
+    // delete-then-insert cascades to the peer's conversation and messages, and never
+    // Room's @Upsert, which can't recognise SQLCipher's conflict exception (see PeerDao).
+    private suspend fun save(peer: Peer) {
+        if (peerDao.update(peer) == 0) peerDao.insert(peer)
     }
 }

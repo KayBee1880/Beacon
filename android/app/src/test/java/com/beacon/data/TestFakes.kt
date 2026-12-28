@@ -84,9 +84,16 @@ class FakeConversationDao : ConversationDao {
 class FakePeerDao : PeerDao {
     val stored = mutableListOf<Peer>()
 
-    override suspend fun upsert(peer: Peer) {
-        stored.removeAll { it.id == peer.id }
-        stored.add(peer)
+    // D-076: mirrors PeerDao's update/insert(IGNORE) pair, which PeerRepository.save combines.
+    override suspend fun update(peer: Peer): Int {
+        val index = stored.indexOfFirst { it.id == peer.id }
+        if (index == -1) return 0
+        stored[index] = peer
+        return 1
+    }
+
+    override suspend fun insert(peer: Peer) {
+        if (stored.none { it.id == peer.id }) stored.add(peer)
     }
 
     override fun observeAll(): Flow<List<Peer>> = MutableStateFlow(stored.sortedByDescending { it.lastSeenAt })

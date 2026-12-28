@@ -19,6 +19,8 @@ import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.wifidirect.WifiDirectFileTransfer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -28,6 +30,13 @@ import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.SecretKey
 
 private const val REQUESTED_MTU = 517
+
+// D-074: from sending our handshake to receiving the peer's. A healthy exchange is one
+// write and one notification on an already-open link, well under a second; ten seconds
+// is generous margin, and still shorter than the coordinators' own 30s overall
+// connect-and-handshake budget, so they see FAILED rather than running out the clock.
+// Provisional, like docs/05's other timing constants, until real-device data says otherwise.
+private const val HANDSHAKE_RESPONSE_TIMEOUT_MS = 10_000L
 
 enum class ChatConnectionState { CONNECTING, HANDSHAKING, READY, FAILED, DISCONNECTED }
 
@@ -78,6 +87,8 @@ class ChatConnection(
     // direct chat this connection exists for, never a replacement for it.
     private var relayGossipSession: RelayGossipSession? = null
 
+    private var handshakeTimeoutJob: Job? = null
+
     // Milestone 7: this connection only ever sends offers (via ChatScreen tapping attach)
     // and receives responses to them, never the reverse (docs/08's own note on this
     // asymmetry: an offer from the peer always arrives at this device's ChatGattServer,
@@ -97,6 +108,8 @@ class ChatConnection(
     }
 
     fun disconnect() {
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = null
         gatt?.disconnect()
         gatt?.close()
         gatt = null
@@ -123,9 +136,9 @@ class ChatConnection(
         enqueueWrite(PendingWrite.OutgoingMessage(message, ChatFrame.EncryptedMessage(payload).encode()))
     }
 
-    // docs/08 §3: this device's own Wi-Fi Direct device address travels in the offer so
-    // the peer can find this device in their own discovery, once BLE has already
-    // authenticated who's asking. No queue-until-ready here either, same reasoning as
+    // docs/08 §3, D-078: the offer carries only the file's metadata; the receiver answers
+    // with the credentials of a Wi-Fi Direct group it hosts, and this side joins it, all
+    // after BLE has already authenticated who's asking. No queue-until-ready here either, same reasoning as
     // sendMessage: attempted before READY, it just fails, ChatScreen already gates the
     // attach button on connectionState per docs/08 §10.
     suspend fun sendAttachment(message: Message) {
@@ -133,8 +146,7 @@ class ChatConnection(
             messageRepository.markFailed(message)
             return
         }
-        val localWifiAddress = WifiDirectFileTransfer(context).getLocalDeviceAddress()
-        if (localWifiAddress == null) {
+        if (!WifiDirectFileTransfer.isSupported()) {
             messageRepository.markFailed(message)
             return
         }
@@ -143,8 +155,7 @@ class ChatConnection(
             fileName = message.attachmentFileName ?: "",
             mimeType = message.attachmentMimeType ?: "application/octet-stream",
             sizeBytes = message.attachmentSizeBytes ?: 0L,
-            contentHash = message.attachmentContentHash ?: ByteArray(0),
-            wifiDeviceAddress = localWifiAddress
+            contentHash = message.attachmentContentHash ?: ByteArray(0)
         )
         pendingOutgoingAttachments[message.id] = message
         val payload = cryptoService.encrypt(key, AttachmentFramePlaintext.encodeOffer(offer))
@@ -158,19 +169,19 @@ class ChatConnection(
         val message = pendingOutgoingAttachments.remove(response.messageId) ?: return
 
         scope.launch {
-            val peerWifiAddress = response.wifiDeviceAddress
-            if (!response.accepted || peerWifiAddress == null) {
+            val group = response.group
+            if (!response.accepted || group == null) {
                 messageRepository.markFailed(message)
                 return@launch
             }
-            // The offer itself reached the peer and they responded, that's what
-            // "delivered" means for the message construct; the file bytes' own progress
-            // lives entirely in attachmentState from here, tracked only on the receiving
-            // side (D-037), this device's own copy was already LOCAL and stays that way.
-            messageRepository.markDelivered(message)
+            // D-083: Sent while the file is moving; Delivered only once the receiver has
+            // confirmed it got the whole file and its hash matched (D-080). Before this,
+            // the message was marked Delivered as soon as the offer was answered, and the
+            // chat row showed this device's own LOCAL copy as "Sent" whatever happened.
+            val sent = messageRepository.markSent(message)
             val file = File(message.attachmentLocalPath ?: return@launch)
-            val success = WifiDirectFileTransfer(context).send(peerWifiAddress, key, file)
-            if (!success) messageRepository.markFailed(message)
+            val success = WifiDirectFileTransfer(context).send(group, key, file)
+            if (success) messageRepository.markDelivered(sent) else messageRepository.markFailed(sent)
         }
     }
 
@@ -212,7 +223,15 @@ class ChatConnection(
                 BluetoothProfile.STATE_CONNECTED -> gatt.requestMtu(REQUESTED_MTU)
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     sessionKey = null
-                    _state.value = ChatConnectionState.DISCONNECTED
+                    handshakeTimeoutJob?.cancel()
+                    // D-074: every failure path in this class sets FAILED and then
+                    // disconnects, so this callback often arrives right after a FAILED;
+                    // overwriting it would hide the failure
+                    // from ChatScreen ("Disconnected" instead of "Connection failed") and
+                    // could let a coordinator waiting for READY-or-FAILED miss it entirely.
+                    if (_state.value != ChatConnectionState.FAILED) {
+                        _state.value = ChatConnectionState.DISCONNECTED
+                    }
                     gatt.close()
                 }
             }
@@ -319,11 +338,30 @@ class ChatConnection(
         val keyPair = cryptoService.generateEphemeralKeyPair()
         ourEphemeralKeyPair = keyPair
         val signature = cryptoService.signEphemeralPublicKey(identity.keystoreAlias, keyPair.public)
-        enqueueWrite(PendingWrite.Handshake(ChatFrame.Handshake(keyPair.public.encoded, signature).encode()))
+        enqueueWrite(
+            PendingWrite.Handshake(ChatFrame.Handshake(keyPair.public.encoded, signature, identity.publicKey).encode())
+        )
+
+        // D-074: a peer that never answers (refused us, or an incompatible version) would
+        // otherwise leave this connection in HANDSHAKING forever, and ChatScreen's input
+        // disabled with "Verifying peer…" and nothing else to go on.
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = scope.launch {
+            delay(HANDSHAKE_RESPONSE_TIMEOUT_MS)
+            if (_state.value == ChatConnectionState.HANDSHAKING) {
+                BeaconLog.w(TAG, "No handshake response within ${HANDSHAKE_RESPONSE_TIMEOUT_MS}ms, giving up")
+                _state.value = ChatConnectionState.FAILED
+                gatt?.disconnect()
+            }
+        }
     }
 
     private fun handleHandshakeResponse(frame: ChatFrame.Handshake) {
         val ourKeyPair = ourEphemeralKeyPair ?: return
+        handshakeTimeoutJob?.cancel()
+        // frame.identityPublicKey is deliberately not used here: this side chose whom to
+        // connect to, so the key to verify against is the one it already holds
+        // (peerPublicKey), never what the response claims.
         val peerEphemeralPublicKey = try {
             cryptoService.decodeAndVerifyEphemeralPublicKey(peerPublicKey, frame.ephemeralPublicKey, frame.signature)
         } catch (e: Exception) {

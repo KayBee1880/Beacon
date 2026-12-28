@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- D-083: the only part of Beacon's private storage another app can be handed a link
+     to, and only one file at a time, only when the user taps that attachment. -->
+<paths>
+    <files-path name="attachments" path="attachments/" />
+    <!-- D-084: the named temporary copy a tapped attachment is actually opened from. -->
+    <cache-path name="opened" path="opened_attachments/" />
+</paths>

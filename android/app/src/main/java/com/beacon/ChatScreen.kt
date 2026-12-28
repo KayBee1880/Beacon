@@ -1,11 +1,15 @@
 package com.beacon
 
 import android.bluetooth.BluetoothManager
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.beacon.ble.ActiveChatConnections
 import com.beacon.ble.ChatConnection
 import com.beacon.ble.ChatConnectionState
@@ -52,8 +57,10 @@ import com.beacon.data.Peer
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.wifidirect.WifiDirectPermissions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -85,11 +92,12 @@ fun ChatScreen(
         val conversation = conversationRepository.getOrCreate(peer.id)
         conversationId = conversation.id
 
-        // D-018's mapping, reversed: find the device address currently associated with
-        // this peer's identity. A miss here means ambient discovery hasn't (yet, or
-        // anymore) resolved this peer; docs/04 §6's "fail cleanly" case.
-        val deviceAddress = peerDiscovery.identityPublicKeyByDeviceAddress.value
-            .entries.firstOrNull { it.value == peer.id }?.key
+        // D-077: the address this peer was most recently heard from. (Previously the
+        // first address ever resolved for it, which goes stale as soon as the peer's
+        // address changes, leaving this screen on "Connecting…" indefinitely.) A miss here
+        // means ambient discovery hasn't (yet, or anymore) resolved this peer; docs/04
+        // §6's "fail cleanly" case.
+        val deviceAddress = peerDiscovery.latestDeviceAddressByPeerId.value[peer.id]
         if (deviceAddress == null) {
             connectionState = ChatConnectionState.FAILED
             return@LaunchedEffect
@@ -291,8 +299,28 @@ private fun MessageRow(message: Message) {
             // with attachments still reads as one continuous thread, not a separate screen.
             val attachmentState = message.attachmentState
             if (attachmentState != null) {
-                Text(message.attachmentFileName ?: "")
-                Text(attachmentStateText(attachmentState), style = MaterialTheme.typography.bodySmall)
+                // D-083: the file is on this phone whenever it's the sender's own copy
+                // (LOCAL) or a finished, hash-checked download (RECEIVED); only then can
+                // it be opened.
+                val openable = attachmentState == AttachmentState.LOCAL || attachmentState == AttachmentState.RECEIVED
+                val context = LocalContext.current
+                val rowScope = rememberCoroutineScope()
+                Column(
+                    horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start,
+                    modifier = if (openable) Modifier.clickable { rowScope.launch { openAttachment(context, message) } } else Modifier
+                ) {
+                    Text(
+                        message.attachmentFileName ?: "",
+                        color = if (openable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                    // D-083: a sender's own copy is always LOCAL, so its attachment state
+                    // says nothing about the transfer; the message status does (Sending
+                    // until the receiver answers, Sent while the file moves, Delivered
+                    // once the receiver confirms it, Failed otherwise).
+                    val statusText = if (isOutgoing) messageStatusText(message.status) else attachmentStateText(attachmentState)
+                    val hint = if (openable) " · " + stringResource(R.string.attachment_tap_to_open) else ""
+                    Text(statusText + hint, style = MaterialTheme.typography.bodySmall)
+                }
             } else {
                 Text(message.content)
                 if (isOutgoing) {
@@ -302,6 +330,42 @@ private fun MessageRow(message: Message) {
         }
     }
 }
+
+// D-083: hands the file to whatever app on this phone views its type, through a
+// FileProvider link that grants that app read access to this one file only.
+//
+// D-084: the link points at a temporary copy under the attachment's own file name, not
+// at the stored file. Attachments are stored by message id with no extension, and the
+// LG G8's viewer refused one ("Cannot open file") even with the right mime type, going by
+// the name instead; the S22's viewer opened the same kind of link fine. The copy lives in
+// the cache, is replaced on the next open, and the stored file is never touched.
+private suspend fun openAttachment(context: Context, message: Message) {
+    val mimeType = message.attachmentMimeType ?: "application/octet-stream"
+    val shareable = withContext(Dispatchers.IO) {
+        val file = message.attachmentLocalPath?.let(::File)
+        if (file == null || !file.exists()) return@withContext null
+        val openDir = File(context.cacheDir, OPENED_ATTACHMENTS_DIR)
+        openDir.deleteRecursively()
+        openDir.mkdirs()
+        file.copyTo(File(openDir, AttachmentFileNames.forViewer(message.attachmentFileName, mimeType)), overwrite = true)
+    }
+    if (shareable == null) {
+        Toast.makeText(context, R.string.attachment_missing, Toast.LENGTH_SHORT).show()
+        return
+    }
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareable)
+    val intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, mimeType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        context.startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(context, R.string.attachment_no_viewer, Toast.LENGTH_SHORT).show()
+    }
+}
+
+// Must match the cache-path entry in res/xml/attachment_paths.xml.
+private const val OPENED_ATTACHMENTS_DIR = "opened_attachments"
 
 @Composable
 private fun attachmentStateText(state: AttachmentState): String = stringResource(

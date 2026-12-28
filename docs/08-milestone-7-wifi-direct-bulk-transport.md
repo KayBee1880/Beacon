@@ -29,6 +29,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 
 **Revised during implementation (D-044):** each side calls `discoverPeers()` for its side effect of activating the local Wi-Fi P2P stack, but the "filter the resulting peer list for the handed-off address" step originally planned here was simplified away: `WifiP2pManager.connect()` accepts a `WifiP2pConfig` built directly from a known `deviceAddress` and does not require that address to already be enumerated in a prior `requestPeers()` result. Waiting for and filtering a peer list would have been real, additional asynchronous complexity (a `PeerListListener`, a wait loop) for a guarantee `connect()` doesn't actually need.
 
+**Revised again after the first real transfer (D-078, 2026-12-28):** handing over device addresses cannot work. Android gives a normal app only the placeholder `02:00:00:00:00:00` for its own Wi-Fi Direct address (the real one needs `LOCAL_MAC_ADDRESS`, a privileged permission), so the first LG → S22 send connected to the placeholder and never reached the S22. Now the offer carries only the file's metadata. The receiver hosts its own group (`WifiP2pManager.createGroup` with a random `DIRECT-xy-Beacon` name and passphrase), waits for it to come up, and answers with the name and passphrase. The sender joins with exactly those credentials. The trust argument below is unchanged: what crosses from BLE to Wi-Fi Direct is now a secret, still only inside the authenticated, encrypted session.
+
 **Why this is the only sound order:** if a device connected to a Wi-Fi Direct peer *first* and only authenticated identity afterward, it would have no way to know whether the file it's about to receive is really from the person it thinks it's talking to, exactly the MITM shape docs/04 §6 already closed for the direct BLE case. Authenticating over BLE first, then handing off only enough information (a MAC address) to find the same already-verified device on a second radio, keeps the trust boundary exactly where it already is.
 
 **Alternatives considered:**
@@ -47,6 +49,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 
 **Revisit when:** real transfers show a meaningful, consistent performance or reliability difference tied to which side ends up group owner.
 
+**Superseded by D-078 (2026-12-28):** the receiver is now always the group owner, since it hosts the group the sender joins, so there is no negotiation and only one socket path on each side: the receiver accepts, the sender connects. This also removes the accept dialog negotiation brings up on many phones.
+
 ## 5. Decision: the bulk transfer is still application-layer encrypted, chunked, with a whole-file integrity check
 
 **Decision:** the Wi-Fi Direct socket carries `[4-byte chunk length][encrypted chunk]` frames, each chunk (provisional: 64 KB of plaintext) encrypted with `CryptoService.encrypt` using the *same* BLE connection's session key, the identical nonce-prepended AES-256-GCM shape every other encrypted frame in this project already uses. The receiver reads chunks until the cumulative decrypted byte count matches the offer's declared size, then verifies the whole file's SHA-256 against the offer's `attachmentContentHash` before marking it `RECEIVED`; a mismatch, a short read, or the socket closing early all produce `FAILED`, and any partial file on disk is deleted.
@@ -58,6 +62,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 - **Skip the whole-file hash, rely on GCM alone**: simpler, rejected, the hash is cheap insurance specifically because nothing about this transport has ever run once, unlike BLE's per-hop encryption which has at least been reasoned through symmetrically on both sides for three milestones now.
 
 **Revisit when:** real transfers show 64 KB is a poor chunk size (too small for throughput, too large for memory pressure on a low-end device); this is exactly the kind of provisional constant docs/05 §1 already established the project would rather ship and correct than block on guessing right.
+
+**Added after the first real transfers (D-080, 2026-12-28):** the stream ends with a one-byte verdict from the receiver (1 when the size and hash check out, 0 otherwise), and the sender counts the transfer as done only once it reads a 1. Without it the sender tore its group down while the last data was still in flight and reported success for a file that never arrived.
 
 ## 6. Decision: attachments are a direct-connection feature, never relayed through the mesh
 
@@ -91,6 +97,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 
 **Revisit when:** never expected to change, short of Android itself changing this requirement.
 
+**Missed until the first real transfer (D-079, 2026-12-28):** `INTERNET`. Android requires it for any socket, including the local one between two phones in a Wi-Fi Direct group; without it the receiver's `ServerSocket` failed with `EPERM` the moment its group came up. It's an install-time permission with no prompt. Holding it doesn't change what Beacon does: there is still no server and no code that reaches past the two phones' own group, but the manifest alone no longer shows that.
+
 **Found during implementation:** discovering *this device's own* Wi-Fi Direct address (needed for the offer, §3) uses `WifiP2pManager.requestDeviceInfo`, added in API 29. Supporting API 26-28 would need the older `WIFI_P2P_THIS_DEVICE_CHANGED_ACTION` broadcast instead, a second code path for an ever-shrinking slice of real devices; judged not worth building for this milestone. Attachments are effectively unavailable below API 29, a real, named scope limit, not an oversight, tracked the same honest way as every other gap in this document.
 
 **A real, unverified platform risk worth naming plainly:** Android's Wi-Fi Direct stack can, on some OEM builds and Android versions, surface a system-level "Invitation to connect" prompt to the *receiving* device when an unfamiliar peer calls `connect()` against it, even though this project's own protocol has already authenticated the two devices to each other over BLE. If that prompt appears, an attachment transfer would silently stall waiting for a system UI interaction neither `ChatScreen` nor this design anticipated or renders anything for. This can't be resolved without real hardware, and is exactly the kind of gap the project has consistently surfaced honestly rather than assumed away (docs/03 §8, docs/07 §1); flagged here rather than glossed over.
@@ -111,6 +119,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 **Decision:** `ChatScreen` gains an attach button next to the existing text input, opening Android's system document picker (`ActivityResultContracts.OpenDocument`), enabled only when `connectionState == READY` (mirroring the existing send-button gating), requesting Wi-Fi Direct permissions on demand at that point (§8) rather than folding them into `BeaconApp`'s app-wide gate, since most users may never send a file. A message with an attachment renders as a distinct row shape (file name plus a state-dependent line: "Sent", "Waiting", "Receiving…", "Received", or "Failed"), reusing `MessageRow`'s existing outgoing/incoming alignment logic, not a wholesale new screen.
 
 **Simplified during implementation:** no tap-to-open affordance for a `RECEIVED`/`LOCAL` attachment exists yet; opening a received file would need a `FileProvider` (a manifest `<provider>` entry plus a file-paths resource) to hand another app a content URI for this app's private storage, real additional Android plumbing judged separable from "can a file actually arrive at all," this milestone's core question. A received file exists on disk and is named in the row, just not yet reachable from a tap.
+
+**Added after the first successful transfer (D-083, 2026-12-28):** tapping an attachment that's on this phone (the sender's own copy, or a finished download) opens it in whatever app handles its type, through a `FileProvider` that exposes only `files/attachments/`, one file per tap, read-only. An outgoing attachment's row now shows its message status (Sending, Sent while the file moves, Delivered once the receiver confirms it, Failed) instead of the sender's own always-`LOCAL` copy, which had read "Sent" even for transfers that failed.
 
 **Why:** reuses the chat screen's existing connection-state gating and message-list rendering rather than inventing a parallel attachment-specific UI; a chat with attachments should still read as one continuous thread, the same principle that kept `ConversationsScreen` a plain list in Milestone 5 rather than something more elaborate.
 
@@ -134,3 +144,16 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 ## 12. Implementation status
 
 Implemented in full per the decisions above: schema (`Message`'s attachment columns, `AttachmentState`), the two new `ChatFrame` types and their offer/response handling in `ChatConnection`/`ChatGattServer`, the Wi-Fi Direct connection and socket transfer code (`com.beacon.wifidirect.WifiDirectFileTransfer`), the manifest/permission changes, and `ChatScreen`'s attach button and attachment row rendering. `BUILD SUCCESSFUL`; entirely unverified against real hardware or a real Wi-Fi Direct connection, same as every BLE-dependent milestone since 2, compounded here by an entire second radio this project has never exercised even once.
+
+**2026-12-28, first real transfer (LG G8 → Galaxy S22):** failed, and showed the address handoff in §3 could never work (D-078). Rebuilt around a receiver-hosted group as described in §3 and §4; awaiting a retest on the two phones.
+
+**2026-12-28, second attempt:** the S22 hosted its group (`DIRECT-mJ-Beacon` on 5220 MHz), then failed to open the data socket with `EPERM` because the manifest lacked `INTERNET` (D-079). Fixed; awaiting a retest.
+
+**2026-12-28, third attempt:** the LG joined the S22's group and opened the data connection, then left within 0.18 s showing Sent while the S22 stayed on Receiving. The sender had treated "written to its own send buffer" as delivered and torn the group down under the data. Now the receiver answers with a one-byte verdict after checking the size and hash, the sender reports success only on that verdict, and the receiver's reads time out after 15 s (D-080). Awaiting a retest.
+
+**2026-12-28, fourth attempt: first success.** LG G8 → Galaxy S22, a 526 KB PNG, arrived and passed the SHA-256 check, marked Received. The S22 → LG direction is not yet tested. Tap-to-open added the same day (D-083).
+
+**2026-12-28, S22 → LG:** the transfer completed (the S22 joined the LG's group on 2.4 GHz and got the receiver's confirmation), but the LG's viewer refused to open the file, most likely because the stored name has no extension. Attachments now open from a temporary copy under their own file name (D-084). Awaiting a retest on the LG.
+
+**2026-12-28, verified both ways.** LG G8 → Galaxy S22 and Galaxy S22 → LG G8 photo transfers both arrived and passed the hash check, and both phones open a received photo from the chat (D-083, D-084). Which phone hosts the group follows who is receiving: the S22 hosted on 5 GHz, the LG on 2.4 GHz, and both joins worked. Not yet tried: large files, non-image types, a transfer interrupted partway, or a phone that's also on a Wi-Fi network on a band the other can't use.
+

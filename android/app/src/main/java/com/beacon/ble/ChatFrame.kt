@@ -2,6 +2,7 @@ package com.beacon.ble
 
 import com.beacon.data.RelayEnvelope
 import com.beacon.data.RelayEnvelopeKind
+import com.beacon.wifidirect.WifiDirectGroup
 import java.nio.ByteBuffer
 
 private const val FRAME_TYPE_HANDSHAKE: Byte = 0x01
@@ -31,7 +32,16 @@ private const val CONTENT_HASH_LENGTH_BYTES = 32
  */
 sealed class ChatFrame {
 
-    data class Handshake(val ephemeralPublicKey: ByteArray, val signature: ByteArray) : ChatFrame()
+    // D-073: identityPublicKey is the sender's claimed identity (Identity.publicKey, the
+    // same Base64 string a Peer's id is). A claim only, never trusted on its own: the
+    // receiver accepts it only if its own discovery already resolved that key, then
+    // verifies signature against it. Replaces looking the sender up by BLE address,
+    // which real phones rotate (an advertising address and a connecting address differ).
+    data class Handshake(
+        val ephemeralPublicKey: ByteArray,
+        val signature: ByteArray,
+        val identityPublicKey: String
+    ) : ChatFrame()
     data class EncryptedMessage(val payload: ByteArray) : ChatFrame()
     data class EncryptedAck(val payload: ByteArray) : ChatFrame()
     data class EncryptedRelayInventory(val payload: ByteArray) : ChatFrame()
@@ -41,13 +51,18 @@ sealed class ChatFrame {
     data class EncryptedAttachmentResponse(val payload: ByteArray) : ChatFrame()
 
     fun encode(): ByteArray = when (this) {
-        is Handshake -> ByteBuffer.allocate(1 + 4 + ephemeralPublicKey.size + 4 + signature.size)
-            .put(FRAME_TYPE_HANDSHAKE)
-            .putInt(ephemeralPublicKey.size)
-            .put(ephemeralPublicKey)
-            .putInt(signature.size)
-            .put(signature)
-            .array()
+        is Handshake -> {
+            val identityBytes = identityPublicKey.toByteArray(Charsets.UTF_8)
+            ByteBuffer.allocate(1 + 4 + ephemeralPublicKey.size + 4 + signature.size + 4 + identityBytes.size)
+                .put(FRAME_TYPE_HANDSHAKE)
+                .putInt(ephemeralPublicKey.size)
+                .put(ephemeralPublicKey)
+                .putInt(signature.size)
+                .put(signature)
+                .putInt(identityBytes.size)
+                .put(identityBytes)
+                .array()
+        }
         is EncryptedMessage -> byteArrayOf(FRAME_TYPE_MESSAGE) + payload
         is EncryptedAck -> byteArrayOf(FRAME_TYPE_ACK) + payload
         is EncryptedRelayInventory -> byteArrayOf(FRAME_TYPE_RELAY_INVENTORY) + payload
@@ -85,7 +100,14 @@ sealed class ChatFrame {
             if (signatureLength < 0 || buffer.remaining() < signatureLength) return null
             val signature = ByteArray(signatureLength).also { buffer.get(it) }
 
-            return Handshake(ephemeralPublicKey, signature)
+            // A pre-D-073 handshake ends here, with no identity field: rejected as
+            // malformed rather than guessed at, both sides need the same app version.
+            if (buffer.remaining() < 4) return null
+            val identityLength = buffer.int
+            if (identityLength <= 0 || buffer.remaining() < identityLength) return null
+            val identityPublicKey = String(ByteArray(identityLength).also { buffer.get(it) }, Charsets.UTF_8)
+
+            return Handshake(ephemeralPublicKey, signature, identityPublicKey)
         }
     }
 }
@@ -219,14 +241,15 @@ data class AttachmentOffer(
     val fileName: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val contentHash: ByteArray,
-    val wifiDeviceAddress: String
+    val contentHash: ByteArray
 )
 
+// D-078: an accepted response carries the group the receiver is hosting for this
+// transfer; a declined one carries none.
 data class AttachmentResponse(
     val messageId: String,
     val accepted: Boolean,
-    val wifiDeviceAddress: String?
+    val group: WifiDirectGroup?
 )
 
 object AttachmentFramePlaintext {
@@ -234,21 +257,18 @@ object AttachmentFramePlaintext {
     fun encodeOffer(offer: AttachmentOffer): ByteArray {
         val fileNameBytes = offer.fileName.toByteArray(Charsets.UTF_8)
         val mimeTypeBytes = offer.mimeType.toByteArray(Charsets.UTF_8)
-        val addressBytes = offer.wifiDeviceAddress.toByteArray(Charsets.US_ASCII)
         val buffer = ByteBuffer.allocate(
             MESSAGE_ID_LENGTH_BYTES +
                 4 + fileNameBytes.size +
                 4 + mimeTypeBytes.size +
                 8 +
-                CONTENT_HASH_LENGTH_BYTES +
-                4 + addressBytes.size
+                CONTENT_HASH_LENGTH_BYTES
         )
         buffer.put(offer.messageId.toByteArray(Charsets.US_ASCII))
         buffer.putInt(fileNameBytes.size).put(fileNameBytes)
         buffer.putInt(mimeTypeBytes.size).put(mimeTypeBytes)
         buffer.putLong(offer.sizeBytes)
         buffer.put(offer.contentHash)
-        buffer.putInt(addressBytes.size).put(addressBytes)
         return buffer.array()
     }
 
@@ -269,45 +289,54 @@ object AttachmentFramePlaintext {
         if (buffer.remaining() < 8 + CONTENT_HASH_LENGTH_BYTES) return null
         val sizeBytes = buffer.long
         val contentHash = ByteArray(CONTENT_HASH_LENGTH_BYTES).also { buffer.get(it) }
-        val address = readLengthPrefixed() ?: return null
 
         return AttachmentOffer(
             messageId = String(messageId, Charsets.US_ASCII),
             fileName = String(fileName, Charsets.UTF_8),
             mimeType = String(mimeType, Charsets.UTF_8),
             sizeBytes = sizeBytes,
-            contentHash = contentHash,
-            wifiDeviceAddress = String(address, Charsets.US_ASCII)
+            contentHash = contentHash
         )
     }
 
     fun encodeResponse(response: AttachmentResponse): ByteArray {
-        val addressBytes = response.wifiDeviceAddress?.toByteArray(Charsets.US_ASCII)
-        val buffer = ByteBuffer.allocate(
-            MESSAGE_ID_LENGTH_BYTES + 1 + 1 + 4 + (addressBytes?.size ?: 0)
-        )
+        val nameBytes = response.group?.networkName?.toByteArray(Charsets.UTF_8)
+        val passphraseBytes = response.group?.passphrase?.toByteArray(Charsets.US_ASCII)
+        val groupSize = if (nameBytes == null || passphraseBytes == null) 0 else 4 + nameBytes.size + 4 + passphraseBytes.size
+        val buffer = ByteBuffer.allocate(MESSAGE_ID_LENGTH_BYTES + 1 + 1 + groupSize)
         buffer.put(response.messageId.toByteArray(Charsets.US_ASCII))
         buffer.put(if (response.accepted) 1.toByte() else 0.toByte())
-        if (addressBytes == null) {
+        if (nameBytes == null || passphraseBytes == null) {
             buffer.put(0.toByte())
         } else {
             buffer.put(1.toByte())
-            buffer.putInt(addressBytes.size).put(addressBytes)
+            buffer.putInt(nameBytes.size).put(nameBytes)
+            buffer.putInt(passphraseBytes.size).put(passphraseBytes)
         }
         return buffer.array()
     }
 
+    // Null for anything malformed, including a group Android would refuse to join
+    // (WifiDirectGroup.isValid), so a bad response fails the transfer instead of crashing it.
     fun decodeResponse(plaintext: ByteArray): AttachmentResponse? {
         val buffer = ByteBuffer.wrap(plaintext)
         if (buffer.remaining() < MESSAGE_ID_LENGTH_BYTES + 2) return null
         val messageId = ByteArray(MESSAGE_ID_LENGTH_BYTES).also { buffer.get(it) }
         val accepted = buffer.get() != 0.toByte()
-        val hasAddress = buffer.get() != 0.toByte()
-        val address = if (hasAddress) {
+        val hasGroup = buffer.get() != 0.toByte()
+
+        fun readLengthPrefixed(): ByteArray? {
             if (buffer.remaining() < 4) return null
             val length = buffer.int
             if (length < 0 || buffer.remaining() < length) return null
-            String(ByteArray(length).also { buffer.get(it) }, Charsets.US_ASCII)
+            return ByteArray(length).also { buffer.get(it) }
+        }
+
+        val group = if (hasGroup) {
+            val name = readLengthPrefixed() ?: return null
+            val passphrase = readLengthPrefixed() ?: return null
+            WifiDirectGroup(String(name, Charsets.UTF_8), String(passphrase, Charsets.US_ASCII))
+                .takeIf { it.isValid() } ?: return null
         } else {
             null
         }
@@ -315,7 +344,7 @@ object AttachmentFramePlaintext {
         return AttachmentResponse(
             messageId = String(messageId, Charsets.US_ASCII),
             accepted = accepted,
-            wifiDeviceAddress = address
+            group = group
         )
     }
 }

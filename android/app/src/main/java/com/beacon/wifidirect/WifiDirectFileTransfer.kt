@@ -9,9 +9,12 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
+import androidx.annotation.RequiresApi
 import com.beacon.diagnostics.BeaconLog
 import com.beacon.crypto.CryptoService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -20,6 +23,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
@@ -30,16 +34,37 @@ import kotlin.coroutines.resumeWithException
 private const val TRANSFER_PORT = 8988
 private const val SOCKET_TIMEOUT_MS = 15_000
 private const val CONNECTION_TIMEOUT_MS = 30_000L
+// D-078: how long the hosting receiver waits for the sender to join its group and open
+// the data socket. Joining means a scan plus a WPA2 handshake plus DHCP on the sender's
+// side, all after the BLE response arrives, so this is the whole join budget, not just a
+// socket accept.
+private const val ACCEPT_TIMEOUT_MS = 45_000
+// D-078: a group client can see groupFormed before DHCP has given it an address, so the
+// first socket connect can fail with the network still unreachable. A few short retries
+// cover that gap without a separate "IP ready" signal.
+private const val CLIENT_CONNECT_ATTEMPTS = 6
+private const val CLIENT_CONNECT_RETRY_DELAY_MS = 1_000L
+// D-080: after its last chunk the sender waits this long for the receiver's one-byte
+// verdict. Covers the receiver draining what's still in flight and hashing the file.
+private const val RESULT_TIMEOUT_MS = 30_000
+// D-080: after writing its verdict, the receiver waits this long for the sender to close
+// first, so its own group teardown can't cut the verdict off in flight.
+private const val RESULT_LINGER_MS = 5_000
+private const val RESULT_OK = 1
+private const val RESULT_FAILED = 0
 // docs/08 §5: provisional, unvalidated against any real transfer.
 private const val CHUNK_SIZE_BYTES = 64 * 1024
 
 /**
  * One-shot bulk transfer over Wi-Fi Direct (docs/08 §4/§5): construct fresh per attempt,
- * exactly like ChatConnection is fresh per chat, never reused across transfers. Which side
- * calls send() vs receive() is decided by the application-level offer/response exchange
- * (docs/08 §3, handled in ChatConnection/ChatGattServer); which side ends up Wi-Fi
- * Direct's group owner is a separate, Android-decided outcome neither function assumes
- * ahead of time, both branch on WifiP2pInfo.isGroupOwner identically.
+ * exactly like ChatConnection is fresh per chat, never reused across transfers.
+ *
+ * D-078: the receiver hosts. It creates its own group with a random network name and
+ * passphrase (hostGroup), sends those back inside the encrypted BLE attachment response,
+ * and waits as group owner (receive). The sender joins with exactly those credentials
+ * (send). Neither side ever needs the other's Wi-Fi Direct device address, which matters
+ * because Android hands a normal app only the anonymized 02:00:00:00:00:00 for its own
+ * address, and joining with credentials needs no user confirmation dialog on either side.
  */
 @SuppressLint("MissingPermission")
 class WifiDirectFileTransfer(private val context: Context) {
@@ -48,34 +73,53 @@ class WifiDirectFileTransfer(private val context: Context) {
     private val channel: WifiP2pManager.Channel = manager.initialize(context, context.mainLooper, null)
     private val cryptoService = CryptoService()
 
-    // Everything past connection setup here is blocking socket/file I/O (ServerSocket.accept,
-    // Socket.connect, stream reads/writes): withContext(Dispatchers.IO) is what keeps this
-    // off whatever dispatcher the caller happens to be on, which for a UI-triggered send can
-    // be Compose's own Main-dispatched scope; blocking that would freeze the chat screen.
-    suspend fun send(peerWifiDeviceAddress: String, sessionKey: SecretKey, file: File): Boolean {
-        return try {
-            discoverPeers()
-            connect(peerWifiDeviceAddress)
-            val info = awaitConnectionInfo() ?: return false
-            withContext(Dispatchers.IO) {
-                openDataSocket(info).use { socket -> sendChunks(socket, sessionKey, file) }
-            }
-            true
-        } catch (e: Exception) {
-            BeaconLog.w(TAG, "Attachment send failed", e)
-            false
-        } finally {
-            removeGroup()
+    // Receiver side, step 1: clears any leftover group, then creates this transfer's own.
+    // Returns null when this device can't host (below API 29, Wi-Fi off, P2P busy), which
+    // the caller turns into a declined response.
+    suspend fun hostGroup(): WifiDirectGroup? {
+        if (!isSupported()) return null
+        removeGroupAndWait()
+        val group = WifiDirectGroup.random()
+        val config = WifiP2pConfig.Builder()
+            .setNetworkName(group.networkName)
+            .setPassphrase(group.passphrase)
+            .build()
+        val created = suspendCancellableCoroutine { cont ->
+            manager.createGroup(channel, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(true)
+                }
+                override fun onFailure(reason: Int) {
+                    BeaconLog.w(TAG, "createGroup failed, reason $reason")
+                    if (cont.isActive) cont.resume(false)
+                }
+            })
         }
+        if (!created) return null
+        // createGroup's onSuccess only means the request was accepted; the group itself
+        // comes up a moment later. Answering before it exists would send the sender
+        // scanning for a network that isn't on the air yet.
+        val info = awaitConnectionInfo { it.groupFormed && it.isGroupOwner }
+        if (info == null) {
+            BeaconLog.w(TAG, "Hosted group never formed")
+            removeGroup()
+            return null
+        }
+        return group
     }
 
+    // Receiver side, step 2: runs only after hostGroup returned a group and the response
+    // carrying it has been sent. Always the group owner here, so always the server socket.
     suspend fun receive(sessionKey: SecretKey, destinationFile: File, expectedSizeBytes: Long, expectedHash: ByteArray): Boolean {
         return try {
-            discoverPeers()
-            val info = awaitConnectionInfo() ?: return false
             val received = withContext(Dispatchers.IO) {
-                openDataSocket(info).use { socket ->
-                    receiveChunks(socket, sessionKey, destinationFile, expectedSizeBytes, expectedHash)
+                acceptDataSocket().use { socket ->
+                    // D-080: without a read timeout a sender that vanishes mid-transfer
+                    // (its FIN lost with its group) leaves this read blocked forever.
+                    socket.soTimeout = SOCKET_TIMEOUT_MS
+                    val ok = receiveChunks(socket, sessionKey, destinationFile, expectedSizeBytes, expectedHash)
+                    reportResult(socket, ok)
+                    ok
                 }
             }
             if (!received) destinationFile.delete()
@@ -89,42 +133,38 @@ class WifiDirectFileTransfer(private val context: Context) {
         }
     }
 
-    // docs/08 §3: this device's own Wi-Fi Direct address, sent in an offer so the peer can
-    // find this device via their own discovery. requestDeviceInfo was added in API 29;
-    // supporting the older broadcast-based fallback (WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
-    // for API 26-28 was judged not worth the added complexity for an ever-shrinking sliver
-    // of real devices, so attachments are effectively unavailable below API 29, a real,
-    // named scope limit, not an oversight.
-    suspend fun getLocalDeviceAddress(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        return suspendCancellableCoroutine { cont ->
-            manager.requestDeviceInfo(channel) { device ->
-                if (cont.isActive) cont.resume(device?.deviceAddress)
+    // Sender side: joins the receiver's group with the credentials from its response,
+    // then connects to the group owner, which is always the receiver.
+    // Everything past connection setup here is blocking socket/file I/O:
+    // withContext(Dispatchers.IO) keeps that off whatever dispatcher the caller is on,
+    // which for a UI-triggered send can be Compose's own Main-dispatched scope.
+    suspend fun send(group: WifiDirectGroup, sessionKey: SecretKey, file: File): Boolean {
+        if (!isSupported()) return false
+        return try {
+            removeGroupAndWait()
+            joinGroup(group)
+            val info = awaitConnectionInfo { it.groupFormed && !it.isGroupOwner }
+                ?: throw IllegalStateException("never joined the receiver's group")
+            val confirmed = withContext(Dispatchers.IO) {
+                connectDataSocket(info).use { socket -> sendChunks(socket, sessionKey, file) }
             }
+            if (!confirmed) BeaconLog.w(TAG, "Attachment send not confirmed by the receiver")
+            confirmed
+        } catch (e: Exception) {
+            BeaconLog.w(TAG, "Attachment send failed", e)
+            false
+        } finally {
+            removeGroup()
         }
     }
 
-    // Fire-and-forget: this only needs to bring the local Wi-Fi P2P stack into an active
-    // state, not build a peer list to filter (docs/08 §3's revised approach, see docs/08's
-    // own note on this simplification). A failure here doesn't abort the transfer outright,
-    // connect()/the connection broadcast below are what actually determine success.
-    private suspend fun discoverPeers() {
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun joinGroup(group: WifiDirectGroup) {
+        val config = WifiP2pConfig.Builder()
+            .setNetworkName(group.networkName)
+            .setPassphrase(group.passphrase)
+            .build()
         suspendCancellableCoroutine<Unit> { cont ->
-            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    if (cont.isActive) cont.resume(Unit)
-                }
-                override fun onFailure(reason: Int) {
-                    BeaconLog.w(TAG, "discoverPeers failed, reason $reason")
-                    if (cont.isActive) cont.resume(Unit)
-                }
-            })
-        }
-    }
-
-    private suspend fun connect(peerWifiDeviceAddress: String) {
-        suspendCancellableCoroutine<Unit> { cont ->
-            val config = WifiP2pConfig().apply { deviceAddress = peerWifiDeviceAddress }
             manager.connect(channel, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     if (cont.isActive) cont.resume(Unit)
@@ -136,52 +176,60 @@ class WifiDirectFileTransfer(private val context: Context) {
         }
     }
 
-    // Registered by both roles: the sender ends up here right after connect() succeeds,
-    // the receiver ends up here without ever having called connect() at all, Android
-    // fires this same broadcast on both ends once its own group-owner negotiation
-    // finishes (docs/08 §4). A bounded wait, not indefinite, same reasoning
-    // MessageRetryCoordinator's own handshake timeout already established.
-    private suspend fun awaitConnectionInfo(): WifiP2pInfo? = withTimeoutOrNull(CONNECTION_TIMEOUT_MS) {
-        suspendCancellableCoroutine { cont ->
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(receiverContext: Context, intent: Intent) {
-                    if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
-                    @Suppress("DEPRECATION")
-                    val info = intent.getParcelableExtra<WifiP2pInfo>(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
-                    if (info != null && info.groupFormed && cont.isActive) {
-                        context.unregisterReceiver(this)
-                        cont.resume(info)
+    // A bounded wait for the connection broadcast to report the state this side is after.
+    // The broadcast is sticky, so registering can deliver the last known state at once;
+    // the predicate is what keeps a stale "no group" from being mistaken for the result.
+    private suspend fun awaitConnectionInfo(isWanted: (WifiP2pInfo) -> Boolean): WifiP2pInfo? =
+        withTimeoutOrNull(CONNECTION_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(receiverContext: Context, intent: Intent) {
+                        if (intent.action != WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION) return
+                        @Suppress("DEPRECATION")
+                        val info = intent.getParcelableExtra<WifiP2pInfo>(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
+                        if (info != null && isWanted(info) && cont.isActive) {
+                            context.unregisterReceiver(this)
+                            cont.resume(info)
+                        }
+                    }
+                }
+                context.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
+                cont.invokeOnCancellation {
+                    try {
+                        context.unregisterReceiver(receiver)
+                    } catch (e: IllegalArgumentException) {
+                        // Already unregistered by a successful resume racing this cancellation; harmless.
                     }
                 }
             }
-            context.registerReceiver(receiver, IntentFilter(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION))
-            cont.invokeOnCancellation {
-                try {
-                    context.unregisterReceiver(receiver)
-                } catch (e: IllegalArgumentException) {
-                    // Already unregistered by a successful resume racing this cancellation; harmless.
+        }
+
+    // One fixed port, agreed by both sides simply by both being this same class.
+    private fun acceptDataSocket(): Socket =
+        ServerSocket(TRANSFER_PORT).use { serverSocket ->
+            serverSocket.soTimeout = ACCEPT_TIMEOUT_MS
+            serverSocket.accept()
+        }
+
+    private suspend fun connectDataSocket(info: WifiP2pInfo): Socket {
+        var lastError: Exception? = null
+        repeat(CLIENT_CONNECT_ATTEMPTS) { attempt ->
+            try {
+                return Socket().apply {
+                    connect(InetSocketAddress(info.groupOwnerAddress, TRANSFER_PORT), SOCKET_TIMEOUT_MS)
                 }
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < CLIENT_CONNECT_ATTEMPTS - 1) delay(CLIENT_CONNECT_RETRY_DELAY_MS)
             }
         }
+        throw lastError ?: IllegalStateException("data socket never connected")
     }
 
-    // D-039: neither send() nor receive() assumes which role it ended up with, both branch
-    // on isGroupOwner identically. One fixed port, agreed by both sides simply by both
-    // being this same class: no negotiation needed for a value neither side chooses per
-    // transfer.
-    private fun openDataSocket(info: WifiP2pInfo): Socket =
-        if (info.isGroupOwner) {
-            ServerSocket(TRANSFER_PORT).use { serverSocket ->
-                serverSocket.soTimeout = SOCKET_TIMEOUT_MS
-                serverSocket.accept()
-            }
-        } else {
-            Socket().apply {
-                connect(java.net.InetSocketAddress(info.groupOwnerAddress, TRANSFER_PORT), SOCKET_TIMEOUT_MS)
-            }
-        }
-
-    private fun sendChunks(socket: Socket, sessionKey: SecretKey, file: File) {
+    // D-080: returns true only once the receiver has said it got the whole file and its
+    // hash matched. flush() only means the bytes reached this phone's own send buffer;
+    // closing and removing the group right after it cut the first real transfer off.
+    private fun sendChunks(socket: Socket, sessionKey: SecretKey, file: File): Boolean {
         val out = DataOutputStream(socket.getOutputStream())
         FileInputStream(file).use { input ->
             val buffer = ByteArray(CHUNK_SIZE_BYTES)
@@ -195,6 +243,23 @@ class WifiDirectFileTransfer(private val context: Context) {
             }
         }
         out.flush()
+        socket.soTimeout = RESULT_TIMEOUT_MS
+        return socket.getInputStream().read() == RESULT_OK
+    }
+
+    // D-080: the receiver's verdict, then a short wait for the sender to close first.
+    // Best effort: if the sender is already gone there's nothing more to do.
+    private fun reportResult(socket: Socket, ok: Boolean) {
+        try {
+            socket.getOutputStream().apply {
+                write(if (ok) RESULT_OK else RESULT_FAILED)
+                flush()
+            }
+            socket.soTimeout = RESULT_LINGER_MS
+            socket.getInputStream().read()
+        } catch (e: Exception) {
+            // Sender gone or slow to close; the verdict either arrived or it didn't.
+        }
     }
 
     // Stops once expectedSizeBytes worth of plaintext has been read, per docs/08 §5;
@@ -247,7 +312,27 @@ class WifiDirectFileTransfer(private val context: Context) {
         })
     }
 
-    private companion object {
-        const val TAG = "WifiDirectFileTransfer"
+    // Before hosting or joining: a group left over from an earlier transfer would make
+    // createGroup/connect fail as busy. Failure here just means there was no group.
+    private suspend fun removeGroupAndWait() {
+        suspendCancellableCoroutine<Unit> { cont ->
+            manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            })
+        }
+    }
+
+    companion object {
+        private const val TAG = "WifiDirectFileTransfer"
+
+        // WifiP2pConfig.Builder, which hosting and joining both need, arrived in API 29;
+        // attachments were already scoped to API 29+ (docs/08 §3), this keeps that limit.
+        @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.Q)
+        fun isSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
     }
 }

@@ -35,6 +35,48 @@ class BeaconDatabaseTest {
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
+    // D-076: found on the first two-phone chat test, 2026-12-28. PeerDao.upsert used
+    // @Insert(onConflict = REPLACE), which SQLite carries out as delete-then-insert; the
+    // delete cascaded to the peer's conversation and messages, so seeing a peer again wiped
+    // the chat, and ChatScreen's next message insert crashed on a missing conversation.
+    // This test's first version also caught the first attempted fix: Room's @Upsert
+    // crashed on SQLCipher's own constraint exception class. It goes through
+    // PeerRepository, the real save path, on a real database with foreign keys enforced,
+    // hence here and not the JVM suite.
+    @Test
+    fun seeingAPeerAgainKeepsItsConversationAndMessages() = runBlocking {
+        val database = BeaconDatabase.build(context, databaseName, prefsName)
+        try {
+            val peerRepository = PeerRepository(database.peerDao())
+            val peer = Peer(id = "test-peer-key", displayName = "Peer", firstSeenAt = 1_000L, lastSeenAt = 1_000L)
+            val conversation = Conversation(id = "test-conversation", peerId = peer.id, createdAt = 1_000L, lastMessageAt = 1_000L)
+            val message = Message(
+                id = UUID.randomUUID().toString(),
+                conversationId = conversation.id,
+                direction = MessageDirection.OUTGOING,
+                content = "hello",
+                status = MessageStatus.SENT,
+                createdAt = 1_000L
+            )
+            peerRepository.recordSeen(peer.id, peer.displayName, seenAt = 1_000L)
+            database.conversationDao().insert(conversation)
+            database.messageDao().insert(message)
+
+            // Both ways a peer gets saved again: a full re-resolve, and an advertisement-only
+            // sighting (D-075).
+            peerRepository.recordSeen(peer.id, peer.displayName, seenAt = 2_000L)
+            peerRepository.markSeen(peer.id, seenAt = 3_000L)
+
+            val reloadedPeer = database.peerDao().get(peer.id)
+            assertEquals(3_000L, reloadedPeer?.lastSeenAt)
+            assertEquals(1_000L, reloadedPeer?.firstSeenAt)
+            assertEquals(conversation, database.conversationDao().get(conversation.id))
+            assertEquals(message.id, database.messageDao().get(message.id)?.id)
+        } finally {
+            database.close()
+        }
+    }
+
     @Test
     fun identityWrittenBeforeARestartIsStillThereAfterReopeningTheDatabase() = runBlocking {
         val identity = Identity(

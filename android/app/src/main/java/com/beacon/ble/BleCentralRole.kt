@@ -12,17 +12,20 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import com.beacon.crypto.IdentityKeyStore
 import com.beacon.diagnostics.BeaconLog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.nio.charset.StandardCharsets
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Permission checks happen upstream, gating whether start() is ever called; see BlePermissions.kt.
 @SuppressLint("MissingPermission")
@@ -38,12 +41,18 @@ class BleCentralRole(
         displayName: String,
         deviceAddress: String,
         encryptionPublicKey: String?
-    ) -> Unit
+    ) -> Unit,
+    // D-075: an advertisement from an address resolved within RESOLVE_REFRESH_MS, at most
+    // once per SEEN_REFRESH_MS: the peer is still here, with no reconnect needed to know it.
+    private val onPeerSeen: suspend (publicKey: String, deviceAddress: String) -> Unit
 ) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 
-    // Guards against opening a second resolve connection while one's already in flight for a device.
-    private val resolvingDevices = ConcurrentHashMap<String, Boolean>()
+    // D-075: whether a scan result opens a resolve connection, only refreshes last-seen,
+    // or does nothing; also still guards against a second resolve while one's in flight.
+    // elapsedRealtime, not wall-clock time: these are intervals, and must not jump if the
+    // user changes the phone's clock.
+    private val resolveSchedule = ResolveSchedule { SystemClock.elapsedRealtime() }
 
     private val _rssiByPeerId = MutableStateFlow<Map<String, Int>>(emptyMap())
     val rssiByPeerId: StateFlow<Map<String, Int>> = _rssiByPeerId
@@ -56,11 +65,33 @@ class BleCentralRole(
     private val _identityPublicKeyByDeviceAddress = MutableStateFlow<Map<String, String>>(emptyMap())
     val identityPublicKeyByDeviceAddress: StateFlow<Map<String, String>> = _identityPublicKeyByDeviceAddress
 
+    // D-077: the reverse direction, for connecting out to a peer: the address that peer
+    // was most recently heard advertising from. The map above keeps every address a peer
+    // has ever resolved at, oldest first, and phones change addresses (a restart of the
+    // app alone starts advertising under a new one); connecting to an old one just sits
+    // on "Connecting…". Updated on every resolve and every advertisement from a resolved
+    // address, so it follows the peer as it rotates.
+    private val _latestDeviceAddressByPeerId = MutableStateFlow<Map<String, String>>(emptyMap())
+    val latestDeviceAddressByPeerId: StateFlow<Map<String, String>> = _latestDeviceAddressByPeerId
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
-            if (resolvingDevices.putIfAbsent(device.address, true) != null) return
-            resolveIdentity(device, result.rssi)
+            val address = device.address
+            if (resolveSchedule.tryStartResolve(address)) {
+                resolveIdentity(device, result.rssi)
+                return
+            }
+            val publicKey = _identityPublicKeyByDeviceAddress.value[address] ?: return
+            // Only written when it actually changes, so a peer advertising several times a
+            // second doesn't push a new StateFlow value each time.
+            if (_latestDeviceAddressByPeerId.value[publicKey] != address) {
+                _latestDeviceAddressByPeerId.update { it + (publicKey to address) }
+            }
+            if (resolveSchedule.shouldRefreshSeen(address)) {
+                _rssiByPeerId.update { it + (publicKey to result.rssi) }
+                scope.launch { onPeerSeen(publicKey, address) }
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -80,24 +111,39 @@ class BleCentralRole(
 
     fun stop() {
         bluetoothManager.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
-        resolvingDevices.clear()
+        resolveSchedule.clear()
         _rssiByPeerId.value = emptyMap()
         _identityPublicKeyByDeviceAddress.value = emptyMap()
+        _latestDeviceAddressByPeerId.value = emptyMap()
     }
 
     private fun resolveIdentity(device: BluetoothDevice, rssi: Int) {
         var resolvedPublicKey: String? = null
         var resolvedDisplayName: String? = null
         var resolvedEncryptionPublicKey: String? = null
+        var succeeded = false
+        // D-081: a resolve ends exactly once, either on the disconnect callback or on the
+        // timeout below, whichever comes first.
+        val finished = AtomicBoolean(false)
+        var timeoutJob: Job? = null
+
+        fun finish(gatt: BluetoothGatt) {
+            if (!finished.compareAndSet(false, true)) return
+            timeoutJob?.cancel()
+            resolveSchedule.onResolveFinished(device.address, succeeded)
+            gatt.close()
+        }
 
         val gattCallback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 when (newState) {
-                    BluetoothProfile.STATE_CONNECTED -> gatt.discoverServices()
-                    BluetoothProfile.STATE_DISCONNECTED -> {
-                        resolvingDevices.remove(device.address)
-                        gatt.close()
+                    BluetoothProfile.STATE_CONNECTED -> {
+                        if (!gatt.discoverServices()) {
+                            BeaconLog.w(TAG, "Resolve of ${device.address}: discoverServices refused")
+                            gatt.disconnect()
+                        }
                     }
+                    BluetoothProfile.STATE_DISCONNECTED -> finish(gatt)
                 }
             }
 
@@ -106,6 +152,7 @@ class BleCentralRole(
                     .getService(BeaconGattProfile.IDENTITY_SERVICE_UUID)
                     ?.getCharacteristic(BeaconGattProfile.PUBLIC_KEY_CHARACTERISTIC_UUID)
                 if (characteristic == null) {
+                    BeaconLog.w(TAG, "Resolve of ${device.address}: no identity service (discovery status $status)")
                     gatt.disconnect()
                 } else {
                     gatt.readCharacteristic(characteristic)
@@ -120,6 +167,7 @@ class BleCentralRole(
                 status: Int
             ) {
                 if (status != BluetoothGatt.GATT_SUCCESS) {
+                    BeaconLog.w(TAG, "Resolve of ${device.address}: read of ${characteristic.uuid} failed, status $status")
                     gatt.disconnect()
                     return
                 }
@@ -153,6 +201,8 @@ class BleCentralRole(
                             }
                             _rssiByPeerId.update { it + (publicKey to rssi) }
                             _identityPublicKeyByDeviceAddress.update { it + (device.address to publicKey) }
+                            _latestDeviceAddressByPeerId.update { it + (publicKey to device.address) }
+                            succeeded = true
                             scope.launch {
                                 onPeerResolved(publicKey, displayName, device.address, verifiedEncryptionPublicKey)
                             }
@@ -163,8 +213,26 @@ class BleCentralRole(
             }
         }
 
-        device.connectGatt(context, false, gattCallback)
+        // null means the request never reached the stack (e.g. Bluetooth turned off), so no
+        // callback will ever arrive to finish this resolve: finish it here instead, or the
+        // address would stay "resolving" and never be tried again.
+        val gatt = device.connectGatt(context, false, gattCallback) ?: run {
+            resolveSchedule.onResolveFinished(device.address, succeeded = false)
+            return
+        }
+        // D-081: a resolve whose connection or reads stall never reaches the disconnect
+        // callback, and an address left "resolving" is never tried again. Seen on the LG
+        // G8 on 2026-12-28: it connected to the S22 and then went silent, never finding it.
+        timeoutJob = scope.launch {
+            delay(RESOLVE_TIMEOUT_MS)
+            if (!finished.get()) {
+                BeaconLog.w(TAG, "Resolve of ${device.address} timed out after ${RESOLVE_TIMEOUT_MS}ms")
+                gatt.disconnect()
+                finish(gatt)
+            }
+        }
     }
+
 
     private fun readNext(gatt: BluetoothGatt, characteristicUuid: UUID) {
         val characteristic = gatt

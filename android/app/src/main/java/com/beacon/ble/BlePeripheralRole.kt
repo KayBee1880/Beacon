@@ -33,7 +33,7 @@ class BlePeripheralRole(
     private val messageRepository: MessageRepository,
     private val peerRepository: PeerRepository,
     private val relayEnvelopeRepository: RelayEnvelopeRepository,
-    private val resolvedIdentityByDeviceAddress: () -> Map<String, String>
+    private val resolvedIdentityPublicKeys: () -> Collection<String>
 ) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 
@@ -182,7 +182,7 @@ class BlePeripheralRole(
             messageRepository = messageRepository,
             peerRepository = peerRepository,
             relayEnvelopeRepository = relayEnvelopeRepository,
-            resolvedIdentityByDeviceAddress = resolvedIdentityByDeviceAddress,
+            resolvedIdentityPublicKeys = resolvedIdentityPublicKeys,
             scope = scope,
             sendToDevice = ::sendToDevice
         )

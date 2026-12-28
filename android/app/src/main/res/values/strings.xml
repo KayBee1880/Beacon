@@ -47,6 +47,9 @@
     <string name="attachment_state_transferring">Receiving…</string>
     <string name="attachment_state_received">Received</string>
     <string name="attachment_state_failed">Failed</string>
+    <string name="attachment_tap_to_open">Tap to open</string>
+    <string name="attachment_no_viewer">No app on this phone can open this file</string>
+    <string name="attachment_missing">This file is no longer on this phone</string>
 
     <string name="mesh_title">Mesh</string>
     <string name="mesh_empty">No peers known yet.</string>

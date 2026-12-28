@@ -12,7 +12,10 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface PeerDiscovery {
     val rssiByPeerId: StateFlow<Map<String, Int>>
-    val identityPublicKeyByDeviceAddress: StateFlow<Map<String, String>>
+    // D-077: where to connect to reach a peer right now (its most recent address). The
+    // full address-to-identity map stays inside BleCentralRole: its only other use is
+    // the handshake identity check (D-073), which takes just the keys.
+    val latestDeviceAddressByPeerId: StateFlow<Map<String, String>>
     fun start(identity: Identity)
     fun stop()
 }
@@ -61,11 +64,22 @@ class BlePeerDiscovery(
             peerRepository.recordSeen(publicKey, displayName, System.currentTimeMillis(), encryptionPublicKey)
             retryCoordinator.onPeerResolved(publicKey, deviceAddress)
             relayGossipCoordinator.onPeerResolved(publicKey, deviceAddress)
+        },
+        // D-075: the coordinators were previously poked on every (near-constant) resolve;
+        // now resolves are at most once a minute per address, so a periodic "still here"
+        // gives them the same chance to act in between. Each applies its own throttle
+        // (pending-message backoff, D-034's five-minute gossip limit), so this is cheap.
+        onPeerSeen = { publicKey, deviceAddress ->
+            peerRepository.markSeen(publicKey, System.currentTimeMillis())
+            retryCoordinator.onPeerResolved(publicKey, deviceAddress)
+            relayGossipCoordinator.onPeerResolved(publicKey, deviceAddress)
         }
     )
 
-    // Declared after central, deliberately: it needs central's resolved-identity map to
-    // hand to ChatGattServer (D-018), so central has to exist first.
+    // Declared after central, deliberately: it needs central's resolved identities to
+    // hand to ChatGattServer (D-073), so central has to exist first. Only the keys are
+    // passed, not the addresses they were seen at, so the server can't fall back into
+    // matching on an address that real phones rotate.
     private val peripheral = BlePeripheralRole(
         context = context,
         scope = scope,
@@ -73,12 +87,12 @@ class BlePeerDiscovery(
         messageRepository = messageRepository,
         peerRepository = peerRepository,
         relayEnvelopeRepository = relayEnvelopeRepository,
-        resolvedIdentityByDeviceAddress = { central.identityPublicKeyByDeviceAddress.value }
+        resolvedIdentityPublicKeys = { central.identityPublicKeyByDeviceAddress.value.values }
     )
 
     override val rssiByPeerId: StateFlow<Map<String, Int>> = central.rssiByPeerId
-    override val identityPublicKeyByDeviceAddress: StateFlow<Map<String, String>> =
-        central.identityPublicKeyByDeviceAddress
+    override val latestDeviceAddressByPeerId: StateFlow<Map<String, String>> =
+        central.latestDeviceAddressByPeerId
 
     override fun start(identity: Identity) {
         peripheral.start(identity)

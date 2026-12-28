@@ -2,11 +2,13 @@ package com.beacon.ble
 
 import com.beacon.data.RelayEnvelope
 import com.beacon.data.RelayEnvelopeKind
+import com.beacon.wifidirect.WifiDirectGroup
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 import java.util.UUID
 
 private fun messageId(): String = UUID.randomUUID().toString()
@@ -20,13 +22,50 @@ class ChatFrameTest {
 
     @Test
     fun `handshake frame round trips through encode and decode`() {
-        val frame = ChatFrame.Handshake(ephemeralPublicKey = byteArrayOf(1, 2, 3), signature = byteArrayOf(9, 8, 7, 6))
+        val frame = ChatFrame.Handshake(
+            ephemeralPublicKey = byteArrayOf(1, 2, 3),
+            signature = byteArrayOf(9, 8, 7, 6),
+            identityPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+identity/key=="
+        )
 
         val decoded = ChatFrame.decode(frame.encode())
 
         val handshake = decoded as? ChatFrame.Handshake ?: throw AssertionError("Expected a Handshake frame, got $decoded")
         assertArrayEquals(frame.ephemeralPublicKey, handshake.ephemeralPublicKey)
         assertArrayEquals(frame.signature, handshake.signature)
+        assertEquals(frame.identityPublicKey, handshake.identityPublicKey)
+    }
+
+    @Test
+    fun `decode rejects a pre D-073 handshake with no identity field`() {
+        // Exactly the layout every build before D-073 sent: type, length-prefixed
+        // ephemeral key, length-prefixed signature, and nothing after.
+        val ephemeralPublicKey = byteArrayOf(1, 2, 3)
+        val signature = byteArrayOf(4, 5)
+        val oldFormat = ByteBuffer.allocate(1 + 4 + ephemeralPublicKey.size + 4 + signature.size)
+            .put(0x01.toByte())
+            .putInt(ephemeralPublicKey.size).put(ephemeralPublicKey)
+            .putInt(signature.size).put(signature)
+            .array()
+
+        assertNull(ChatFrame.decode(oldFormat))
+    }
+
+    @Test
+    fun `decode rejects a handshake with an empty identity field`() {
+        val frame = ChatFrame.Handshake(byteArrayOf(1, 2, 3), byteArrayOf(4, 5), identityPublicKey = "")
+
+        assertNull(ChatFrame.decode(frame.encode()))
+    }
+
+    @Test
+    fun `a handshake with real sized keys fits the negotiated MTU`() {
+        // Real sizes: an X.509-encoded P-256 public key is 91 bytes, a DER ECDSA P-256
+        // signature at most 72, and Identity.publicKey is that same 91-byte key in Base64
+        // (124 characters). One ATT write carries MTU - 3 bytes; D-017 negotiates 517.
+        val frame = ChatFrame.Handshake(ByteArray(91), ByteArray(72), "A".repeat(124))
+
+        assertTrue(frame.encode().size <= 517 - 3)
     }
 
     @Test
@@ -50,7 +89,11 @@ class ChatFrameTest {
 
     @Test
     fun `decode returns null for a truncated handshake frame`() {
-        val frame = ChatFrame.Handshake(ephemeralPublicKey = byteArrayOf(1, 2, 3, 4), signature = byteArrayOf(5, 6))
+        val frame = ChatFrame.Handshake(
+            ephemeralPublicKey = byteArrayOf(1, 2, 3, 4),
+            signature = byteArrayOf(5, 6),
+            identityPublicKey = "identity-key"
+        )
         val encoded = frame.encode()
 
         // Cut the frame off mid length-prefix, exactly the "malformed or partial write"
@@ -157,8 +200,7 @@ class ChatFrameTest {
             fileName = "photo.jpg",
             mimeType = "image/jpeg",
             sizeBytes = 123_456L,
-            contentHash = ByteArray(32) { it.toByte() },
-            wifiDeviceAddress = "02:00:00:00:00:01"
+            contentHash = ByteArray(32) { it.toByte() }
         )
 
         val decoded = AttachmentFramePlaintext.decodeOffer(AttachmentFramePlaintext.encodeOffer(offer))
@@ -169,18 +211,46 @@ class ChatFrameTest {
         assertEquals(offer.mimeType, decoded.mimeType)
         assertEquals(offer.sizeBytes, decoded.sizeBytes)
         assertArrayEquals(offer.contentHash, decoded.contentHash)
-        assertEquals(offer.wifiDeviceAddress, decoded.wifiDeviceAddress)
     }
 
     @Test
-    fun `attachment response round trips with and without a device address`() {
-        val accepted = AttachmentResponse(messageId(), accepted = true, wifiDeviceAddress = "02:00:00:00:00:02")
-        val rejected = AttachmentResponse(messageId(), accepted = false, wifiDeviceAddress = null)
+    fun `attachment response round trips with and without a group`() {
+        val accepted = AttachmentResponse(messageId(), accepted = true, group = WifiDirectGroup.random())
+        val rejected = AttachmentResponse(messageId(), accepted = false, group = null)
 
         val decodedAccepted = AttachmentFramePlaintext.decodeResponse(AttachmentFramePlaintext.encodeResponse(accepted))
         val decodedRejected = AttachmentFramePlaintext.decodeResponse(AttachmentFramePlaintext.encodeResponse(rejected))
 
         assertEquals(accepted, decodedAccepted)
         assertEquals(rejected, decodedRejected)
+    }
+
+    @Test
+    fun `attachment response carrying a group Android would refuse decodes to null`() {
+        val badName = AttachmentResponse(messageId(), accepted = true, group = WifiDirectGroup("NotDirect", "longenoughpass"))
+        val shortPassphrase = AttachmentResponse(messageId(), accepted = true, group = WifiDirectGroup("DIRECT-ab-Beacon", "short"))
+
+        assertNull(AttachmentFramePlaintext.decodeResponse(AttachmentFramePlaintext.encodeResponse(badName)))
+        assertNull(AttachmentFramePlaintext.decodeResponse(AttachmentFramePlaintext.encodeResponse(shortPassphrase)))
+    }
+
+    @Test
+    fun `attachment response truncated inside the group decodes to null`() {
+        val encoded = AttachmentFramePlaintext.encodeResponse(
+            AttachmentResponse(messageId(), accepted = true, group = WifiDirectGroup.random())
+        )
+
+        assertNull(AttachmentFramePlaintext.decodeResponse(encoded.copyOf(encoded.size - 3)))
+    }
+
+    @Test
+    fun `attachment response fits in one BLE write`() {
+        val encoded = AttachmentFramePlaintext.encodeResponse(
+            AttachmentResponse(messageId(), accepted = true, group = WifiDirectGroup.random())
+        )
+
+        // Plaintext plus AES-GCM's 12 byte IV and 16 byte tag plus the 1 byte frame type,
+        // against the 514 byte write limit at MTU 517.
+        assertTrue(encoded.size + 12 + 16 + 1 <= 514)
     }
 }
