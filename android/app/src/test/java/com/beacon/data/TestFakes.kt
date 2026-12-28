@@ -57,7 +57,24 @@ class FakeMessageDao : MessageDao {
         message.conversationId == conversationId &&
             message.direction == outgoing &&
             (message.status == sending || message.status == sent) &&
-            (nextRetryAt == null || nextRetryAt <= now)
+            (nextRetryAt == null || nextRetryAt <= now) &&
+            message.attachmentState == null
+    }
+
+    override suspend fun getIncomingAttachmentsInFlight(
+        incoming: MessageDirection,
+        offered: AttachmentState,
+        transferring: AttachmentState
+    ): List<Message> = stored.filter {
+        it.direction == incoming && (it.attachmentState == offered || it.attachmentState == transferring)
+    }
+
+    override suspend fun getOutgoingAttachmentsInFlight(
+        outgoing: MessageDirection,
+        sending: MessageStatus,
+        sent: MessageStatus
+    ): List<Message> = stored.filter {
+        it.direction == outgoing && it.attachmentState != null && (it.status == sending || it.status == sent)
     }
 }
 

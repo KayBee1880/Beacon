@@ -126,6 +126,27 @@ class BleCentralRole(
         // timeout below, whichever comes first.
         val finished = AtomicBoolean(false)
         var timeoutJob: Job? = null
+        // D-082: which step this resolve is on, so a timeout says where it stalled. The
+        // LG has no adb; its Diagnostics screen is the only place this shows up. Written
+        // from GATT callback threads and read by the timeout; a stale read only means a
+        // slightly out-of-date word in a warning, so no extra synchronization.
+        var stage = "connecting"
+
+        // A read that's refused never gets a callback, which would stall this resolve
+        // until the timeout; refused means give up now.
+        fun read(gatt: BluetoothGatt, characteristicUuid: UUID) {
+            stage = "reading ${characteristicName(characteristicUuid)}"
+            val characteristic = gatt
+                .getService(BeaconGattProfile.IDENTITY_SERVICE_UUID)
+                ?.getCharacteristic(characteristicUuid)
+            if (characteristic == null) {
+                BeaconLog.w(TAG, "Resolve of ${device.address}: no ${characteristicName(characteristicUuid)} characteristic")
+                gatt.disconnect()
+            } else if (!gatt.readCharacteristic(characteristic)) {
+                BeaconLog.w(TAG, "Resolve of ${device.address}: $stage refused")
+                gatt.disconnect()
+            }
+        }
 
         fun finish(gatt: BluetoothGatt) {
             if (!finished.compareAndSet(false, true)) return
@@ -138,9 +159,20 @@ class BleCentralRole(
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 when (newState) {
                     BluetoothProfile.STATE_CONNECTED -> {
-                        if (!gatt.discoverServices()) {
-                            BeaconLog.w(TAG, "Resolve of ${device.address}: discoverServices refused")
-                            gatt.disconnect()
+                        stage = "waiting to discover services"
+                        // D-082: a short pause before service discovery, a widely used
+                        // workaround for Android stacks that lose a discovery started
+                        // while the link is still settling its connection parameters.
+                        // Suspected on the LG G8 (Android 10), whose resolves of the S22
+                        // stalled until D-081's timeout.
+                        scope.launch {
+                            delay(DISCOVER_SERVICES_DELAY_MS)
+                            if (finished.get()) return@launch
+                            stage = "discovering services"
+                            if (!gatt.discoverServices()) {
+                                BeaconLog.w(TAG, "Resolve of ${device.address}: discoverServices refused")
+                                gatt.disconnect()
+                            }
                         }
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> finish(gatt)
@@ -148,14 +180,11 @@ class BleCentralRole(
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                val characteristic = gatt
-                    .getService(BeaconGattProfile.IDENTITY_SERVICE_UUID)
-                    ?.getCharacteristic(BeaconGattProfile.PUBLIC_KEY_CHARACTERISTIC_UUID)
-                if (characteristic == null) {
+                if (gatt.getService(BeaconGattProfile.IDENTITY_SERVICE_UUID) == null) {
                     BeaconLog.w(TAG, "Resolve of ${device.address}: no identity service (discovery status $status)")
                     gatt.disconnect()
                 } else {
-                    gatt.readCharacteristic(characteristic)
+                    read(gatt, BeaconGattProfile.PUBLIC_KEY_CHARACTERISTIC_UUID)
                 }
             }
 
@@ -178,15 +207,15 @@ class BleCentralRole(
                 when (characteristic.uuid) {
                     BeaconGattProfile.PUBLIC_KEY_CHARACTERISTIC_UUID -> {
                         resolvedPublicKey = String(value, StandardCharsets.UTF_8)
-                        readNext(gatt, BeaconGattProfile.DISPLAY_NAME_CHARACTERISTIC_UUID)
+                        read(gatt, BeaconGattProfile.DISPLAY_NAME_CHARACTERISTIC_UUID)
                     }
                     BeaconGattProfile.DISPLAY_NAME_CHARACTERISTIC_UUID -> {
                         resolvedDisplayName = String(value, StandardCharsets.UTF_8)
-                        readNext(gatt, BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_CHARACTERISTIC_UUID)
+                        read(gatt, BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_CHARACTERISTIC_UUID)
                     }
                     BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_CHARACTERISTIC_UUID -> {
                         resolvedEncryptionPublicKey = String(value, StandardCharsets.UTF_8)
-                        readNext(gatt, BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_SIGNATURE_CHARACTERISTIC_UUID)
+                        read(gatt, BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_SIGNATURE_CHARACTERISTIC_UUID)
                     }
                     BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_SIGNATURE_CHARACTERISTIC_UUID -> {
                         val publicKey = resolvedPublicKey
@@ -226,7 +255,7 @@ class BleCentralRole(
         timeoutJob = scope.launch {
             delay(RESOLVE_TIMEOUT_MS)
             if (!finished.get()) {
-                BeaconLog.w(TAG, "Resolve of ${device.address} timed out after ${RESOLVE_TIMEOUT_MS}ms")
+                BeaconLog.w(TAG, "Resolve of ${device.address} timed out after ${RESOLVE_TIMEOUT_MS}ms while $stage")
                 gatt.disconnect()
                 finish(gatt)
             }
@@ -234,15 +263,13 @@ class BleCentralRole(
     }
 
 
-    private fun readNext(gatt: BluetoothGatt, characteristicUuid: UUID) {
-        val characteristic = gatt
-            .getService(BeaconGattProfile.IDENTITY_SERVICE_UUID)
-            ?.getCharacteristic(characteristicUuid)
-        if (characteristic == null) {
-            gatt.disconnect()
-        } else {
-            gatt.readCharacteristic(characteristic)
-        }
+    // D-082: readable names for the Diagnostics warnings above.
+    private fun characteristicName(uuid: UUID): String = when (uuid) {
+        BeaconGattProfile.PUBLIC_KEY_CHARACTERISTIC_UUID -> "public key"
+        BeaconGattProfile.DISPLAY_NAME_CHARACTERISTIC_UUID -> "display name"
+        BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_CHARACTERISTIC_UUID -> "encryption key"
+        BeaconGattProfile.ENCRYPTION_PUBLIC_KEY_SIGNATURE_CHARACTERISTIC_UUID -> "encryption key signature"
+        else -> uuid.toString()
     }
 
     private fun verifyEncryptionPublicKey(peerPublicKey: String, encryptionPublicKeyBase64: String, signatureBase64: String): Boolean =

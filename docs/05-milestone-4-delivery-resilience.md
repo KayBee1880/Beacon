@@ -91,3 +91,5 @@ The naive fix, "add a retry loop inside `ChatConnection`," breaks immediately: a
 ## 10. Next step
 
 Implement the `Message` schema change (`retryCount`, `nextRetryAt`, version bump, `fallbackToDestructiveMigration`), `MessageRepository.scheduleRetry` and a conversation-scoped, backoff-aware retryable-messages query, the small active-connection registry, and the retry coordinator itself wired into `BeaconApplication` alongside `peerDiscovery`. Ready to start on that?
+
+**2026-12-28 (D-086):** the background retry query now matches text messages only. It had also matched unfinished outgoing attachments, which it would have resent as empty text messages whose acks then marked the attachment Delivered. Attachments are not retried automatically (docs/08 §7).

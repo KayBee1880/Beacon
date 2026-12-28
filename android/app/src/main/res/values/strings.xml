@@ -25,6 +25,8 @@
     <string name="chat_status_ready">Connected</string>
     <string name="chat_status_failed">Connection failed</string>
     <string name="chat_status_disconnected">Disconnected</string>
+    <string name="chat_status_retrying">Trying again…</string>
+    <string name="chat_retry_button">Retry</string>
     <string name="chat_message_hint">Message</string>
     <string name="chat_send_button">Send</string>
     <string name="chat_empty">No messages yet.</string>

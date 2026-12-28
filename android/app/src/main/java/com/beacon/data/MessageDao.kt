@@ -57,6 +57,9 @@ interface MessageDao {
 
     // The retry coordinator's query (docs/05 §5): scoped to one conversation, and gated
     // by nextRetryAt so a peer seen repeatedly doesn't trigger a resend on every sighting.
+    // D-086: text messages only. The coordinator resends with sendMessage, which would
+    // turn an unfinished attachment into an empty text message, and its ack would then
+    // mark the attachment Delivered. Attachments aren't retried at all (docs/08 §7).
     @Query(
         """
         SELECT * FROM message
@@ -64,11 +67,30 @@ interface MessageDao {
         AND direction = :outgoing
         AND (status = :sending OR status = :sent)
         AND (nextRetryAt IS NULL OR nextRetryAt <= :now)
+        AND attachmentState IS NULL
         """
     )
     suspend fun getRetryableForConversation(
         conversationId: String,
         now: Long,
+        outgoing: MessageDirection = MessageDirection.OUTGOING,
+        sending: MessageStatus = MessageStatus.SENDING,
+        sent: MessageStatus = MessageStatus.SENT
+    ): List<Message>
+
+    // D-086: incoming attachments still on their way (offered or mid-transfer). Run once at
+    // startup, when nothing can actually be transferring, so every row here was cut off by
+    // the app or phone stopping.
+    @Query("SELECT * FROM message WHERE direction = :incoming AND (attachmentState = :offered OR attachmentState = :transferring)")
+    suspend fun getIncomingAttachmentsInFlight(
+        incoming: MessageDirection = MessageDirection.INCOMING,
+        offered: AttachmentState = AttachmentState.OFFERED,
+        transferring: AttachmentState = AttachmentState.TRANSFERRING
+    ): List<Message>
+
+    // D-086: outgoing attachments that never reached Delivered or Failed. Same startup-only use.
+    @Query("SELECT * FROM message WHERE direction = :outgoing AND attachmentState IS NOT NULL AND (status = :sending OR status = :sent)")
+    suspend fun getOutgoingAttachmentsInFlight(
         outgoing: MessageDirection = MessageDirection.OUTGOING,
         sending: MessageStatus = MessageStatus.SENDING,
         sent: MessageStatus = MessageStatus.SENT

@@ -58,9 +58,13 @@ import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.wifidirect.WifiDirectPermissions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -87,45 +91,80 @@ fun ChatScreen(
     var conversationId by remember(peer.id) { mutableStateOf<String?>(null) }
     var connectionState by remember(peer.id) { mutableStateOf(ChatConnectionState.CONNECTING) }
     var connection by remember(peer.id) { mutableStateOf<ChatConnection?>(null) }
+    // D-085: bumping this restarts the whole connect-and-retry loop (the Retry button).
+    var retryRequest by remember(peer.id) { mutableStateOf(0) }
+    var retryPhase by remember(peer.id) { mutableStateOf(RetryPhase.NONE) }
 
-    LaunchedEffect(peer.id) {
+    LaunchedEffect(peer.id, retryRequest) {
+        val effectScope = this
+        retryPhase = RetryPhase.NONE
         val conversation = conversationRepository.getOrCreate(peer.id)
         conversationId = conversation.id
-
-        // D-077: the address this peer was most recently heard from. (Previously the
-        // first address ever resolved for it, which goes stale as soon as the peer's
-        // address changes, leaving this screen on "Connecting…" indefinitely.) A miss here
-        // means ambient discovery hasn't (yet, or anymore) resolved this peer; docs/04
-        // §6's "fail cleanly" case.
-        val deviceAddress = peerDiscovery.latestDeviceAddressByPeerId.value[peer.id]
-        if (deviceAddress == null) {
-            connectionState = ChatConnectionState.FAILED
-            return@LaunchedEffect
-        }
-
         val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val device = bluetoothManager.adapter.getRemoteDevice(deviceAddress)
 
-        val chatConnection = ChatConnection(
-            context = context,
-            identity = identity,
-            peerPublicKey = peer.id,
-            conversationId = conversation.id,
-            conversationRepository = conversationRepository,
-            messageRepository = messageRepository,
-            peerRepository = peerRepository,
-            relayEnvelopeRepository = relayEnvelopeRepository,
-            scope = this
-        )
-        // D-024: if a background retry already holds a connection to this peer, don't
-        // open a second one, this screen just shows whatever state that leaves it in.
-        if (!activeChatConnections.tryRegister(peer.id, chatConnection)) {
-            connectionState = ChatConnectionState.FAILED
-            return@LaunchedEffect
+        // One attempt: find the peer's address, connect, and stay connected for as long
+        // as the link lasts. True if it ever reached READY, so a chat that worked and then
+        // dropped starts its retries over instead of using up the ones a failure would.
+        suspend fun attempt(): Boolean {
+            // D-077: the address this peer was most recently heard from. D-085: if
+            // discovery hasn't resolved the peer yet, wait for it rather than failing on
+            // the spot, which is what made a freshly opened chat say "Connection failed".
+            val deviceAddress = withTimeoutOrNull(ChatRetryPolicy.ADDRESS_WAIT_MS) {
+                peerDiscovery.latestDeviceAddressByPeerId.mapNotNull { it[peer.id] }.first()
+            } ?: run {
+                connectionState = ChatConnectionState.FAILED
+                return false
+            }
+            val device = bluetoothManager.adapter.getRemoteDevice(deviceAddress)
+
+            val chatConnection = ChatConnection(
+                context = context,
+                identity = identity,
+                peerPublicKey = peer.id,
+                conversationId = conversation.id,
+                conversationRepository = conversationRepository,
+                messageRepository = messageRepository,
+                peerRepository = peerRepository,
+                relayEnvelopeRepository = relayEnvelopeRepository,
+                scope = effectScope
+            )
+            // D-024: if a background retry already holds a connection to this peer, don't
+            // open a second one. D-085: that's now just a failed attempt; the background
+            // one finishes within its own timeout and the next attempt gets in.
+            if (!activeChatConnections.tryRegister(peer.id, chatConnection)) {
+                connectionState = ChatConnectionState.FAILED
+                return false
+            }
+            connection = chatConnection
+            val mirror = effectScope.launch { chatConnection.state.collect { connectionState = it } }
+            try {
+                chatConnection.connect(device)
+                val reached = withTimeoutOrNull(ChatRetryPolicy.ATTEMPT_TIMEOUT_MS) {
+                    chatConnection.state.first { it == ChatConnectionState.READY || it.isFinished() }
+                }
+                if (reached != ChatConnectionState.READY) return false
+                chatConnection.state.first { it.isFinished() }
+                return true
+            } finally {
+                mirror.cancel()
+                activeChatConnections.unregister(peer.id, chatConnection)
+                chatConnection.disconnect()
+                if (connection === chatConnection) connection = null
+                if (!connectionState.isFinished()) connectionState = ChatConnectionState.FAILED
+            }
         }
-        connection = chatConnection
-        launch { chatConnection.state.collect { connectionState = it } }
-        chatConnection.connect(device)
+
+        var failedAttempts = 0
+        while (true) {
+            connectionState = ChatConnectionState.CONNECTING
+            if (attempt()) failedAttempts = 0
+            failedAttempts++
+            val wait = ChatRetryPolicy.delayBeforeRetry(failedAttempts) ?: break
+            retryPhase = RetryPhase.WAITING
+            delay(wait)
+            retryPhase = RetryPhase.NONE
+        }
+        retryPhase = RetryPhase.GAVE_UP
     }
 
     DisposableEffect(peer.id) {
@@ -170,7 +209,17 @@ fun ChatScreen(
             Spacer(Modifier.width(8.dp))
             Column {
                 Text(peer.displayName, style = MaterialTheme.typography.titleMedium)
-                Text(connectionStatusText(connectionState), style = MaterialTheme.typography.bodySmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (retryPhase == RetryPhase.WAITING) stringResource(R.string.chat_status_retrying)
+                        else connectionStatusText(connectionState),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    // D-085: only once the automatic retries have run out.
+                    if (retryPhase == RetryPhase.GAVE_UP) {
+                        TextButton(onClick = { retryRequest++ }) { Text(stringResource(R.string.chat_retry_button)) }
+                    }
+                }
                 if (signal != null) {
                     Text(signalStrengthText(signal), style = MaterialTheme.typography.bodySmall)
                 }
@@ -274,6 +323,13 @@ private fun signalStrengthText(signal: SignalStrength): String = stringResource(
         SignalStrength.WEAK -> R.string.signal_weak
     }
 )
+
+// D-085: where ChatScreen's automatic retries stand. WAITING is the pause between two
+// attempts; GAVE_UP shows the Retry button.
+private enum class RetryPhase { NONE, WAITING, GAVE_UP }
+
+private fun ChatConnectionState.isFinished(): Boolean =
+    this == ChatConnectionState.FAILED || this == ChatConnectionState.DISCONNECTED
 
 @Composable
 private fun connectionStatusText(state: ChatConnectionState): String = stringResource(

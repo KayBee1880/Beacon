@@ -102,3 +102,6 @@ Design is settled enough to implement: the `PeerDao` upsert method, the `BeaconG
 
 **2026-12-28, later:** after a reinstall the S22 found the LG but the LG never found the S22. The LG's identity resolve connected and then stalled, and with no timeout that address was never tried again. Each resolve is now abandoned after 15 seconds and retried, and every resolve failure writes a warning to Diagnostics (D-081).
 
+**2026-12-28, resolve tuning (D-082):** a resolve now waits 600 ms after connecting before asking for the peer's services, a common workaround for older Android stacks, and a timed-out resolve says in Diagnostics which step it was on.
+
+**Verified 2026-12-28 on both phones** with D-082 installed: discovery both ways.

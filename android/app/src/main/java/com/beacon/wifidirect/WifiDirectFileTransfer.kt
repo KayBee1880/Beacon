@@ -78,6 +78,11 @@ class WifiDirectFileTransfer(private val context: Context) {
     // the caller turns into a declined response.
     suspend fun hostGroup(): WifiDirectGroup? {
         if (!isSupported()) return null
+        // D-087: without it createGroup fails with a bare "reason 0" (ERROR); say why.
+        if (!WifiDirectPermissions.allGranted(context)) {
+            BeaconLog.w(TAG, "Can't receive the file: Nearby Wi-Fi devices permission not granted")
+            return null
+        }
         removeGroupAndWait()
         val group = WifiDirectGroup.random()
         val config = WifiP2pConfig.Builder()

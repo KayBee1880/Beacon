@@ -3,6 +3,7 @@ package com.beacon.data
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import kotlinx.coroutines.flow.Flow
+import java.io.File
 import java.util.UUID
 
 class MessageRepository(
@@ -161,6 +162,22 @@ class MessageRepository(
         val updated = message.copy(status = MessageStatus.FAILED)
         messageDao.update(updated)
         return updated
+    }
+
+    // D-086: at startup, nothing can be mid-transfer, so any attachment still marked as on
+    // its way was cut off when the app or phone stopped, and would otherwise say
+    // "Receiving…" or "Sent" forever. Incoming ones become FAILED and lose their partial
+    // file; outgoing ones become FAILED (the sender's own copy stays). Returns how many
+    // rows it changed.
+    suspend fun failInterruptedAttachments(): Int {
+        val incoming = messageDao.getIncomingAttachmentsInFlight()
+        incoming.forEach { message ->
+            message.attachmentLocalPath?.let { File(it).delete() }
+            messageDao.update(message.copy(attachmentState = AttachmentState.FAILED))
+        }
+        val outgoing = messageDao.getOutgoingAttachmentsInFlight()
+        outgoing.forEach { message -> messageDao.update(message.copy(status = MessageStatus.FAILED)) }
+        return incoming.size + outgoing.size
     }
 
     suspend fun getRetryableForConversation(conversationId: String): List<Message> =

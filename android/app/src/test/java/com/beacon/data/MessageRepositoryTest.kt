@@ -2,8 +2,10 @@ package com.beacon.data
 
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.util.UUID
 
 private const val BASE_RETRY_DELAY_MS = 5_000L
@@ -129,5 +131,37 @@ class MessageRepositoryTest {
 
         assertEquals(null, duplicate)
         assertEquals(touchedAtFirstDelivery, requireNotNull(conversationDao.get(conversationId)).lastMessageAt)
+    }
+
+    // D-086: the startup cleanup's logic, on the in-memory fake. The real SQL is covered
+    // by BeaconDatabaseTest.interruptedAttachmentsFailAtStartupAndAreNeverRetriedAsText.
+    @Test
+    fun `failInterruptedAttachments fails cut-off transfers and deletes partial downloads`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val partialFile = File.createTempFile("beacon-partial", null)
+        val conversationId = UUID.randomUUID().toString()
+        fun attachment(direction: MessageDirection, status: MessageStatus, state: AttachmentState, path: String? = null) = Message(
+            id = UUID.randomUUID().toString(),
+            conversationId = conversationId,
+            direction = direction,
+            content = "",
+            status = status,
+            createdAt = System.currentTimeMillis(),
+            attachmentLocalPath = path,
+            attachmentState = state
+        )
+        val receiving = attachment(MessageDirection.INCOMING, MessageStatus.DELIVERED, AttachmentState.TRANSFERRING, partialFile.absolutePath)
+        val received = attachment(MessageDirection.INCOMING, MessageStatus.DELIVERED, AttachmentState.RECEIVED)
+        val sending = attachment(MessageDirection.OUTGOING, MessageStatus.SENT, AttachmentState.LOCAL)
+        val delivered = attachment(MessageDirection.OUTGOING, MessageStatus.DELIVERED, AttachmentState.LOCAL)
+        messageDao.stored.addAll(listOf(receiving, received, sending, delivered))
+
+        assertEquals(2, repository.failInterruptedAttachments())
+
+        assertEquals(AttachmentState.FAILED, messageDao.stored.single { it.id == receiving.id }.attachmentState)
+        assertFalse(partialFile.exists())
+        assertEquals(AttachmentState.RECEIVED, messageDao.stored.single { it.id == received.id }.attachmentState)
+        assertEquals(MessageStatus.FAILED, messageDao.stored.single { it.id == sending.id }.status)
+        assertEquals(MessageStatus.DELIVERED, messageDao.stored.single { it.id == delivered.id }.status)
     }
 }

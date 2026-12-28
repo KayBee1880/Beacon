@@ -13,6 +13,7 @@ import com.beacon.data.RelayEnvelopeRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class BeaconApplication : Application() {
 
@@ -59,6 +60,9 @@ class BeaconApplication : Application() {
             relayEnvelopeRepository,
             identityRepository
         )
+        // D-086: started before discovery exists; it finishes in milliseconds, while any
+        // new transfer needs a BLE connection and handshake first, which take seconds.
+        applicationScope.launch { messageRepository.failInterruptedAttachments() }
         activeChatConnections = ActiveChatConnections()
         peerDiscovery = BlePeerDiscovery(
             this,

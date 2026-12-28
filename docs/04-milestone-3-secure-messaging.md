@@ -108,3 +108,7 @@ A "session" for §3's ephemeral key purposes is one open chat connection: establ
 ## 10. Next step
 
 Implement `CryptoService` (ephemeral EC keygen, signed key exchange, ECDH, hand-rolled HKDF, AES-GCM encrypt/decrypt), extend `BeaconGattProfile` with the ephemeral-key and message characteristics, build the chat screen and send/receive flow, and wire the acknowledgement path. Ready to start on that?
+
+**2026-12-28, chat retry (D-085):** the chat screen no longer gives up after one attempt. It waits up to 30 seconds for discovery to find the peer, retries a failed connection after 2, 5 and 10 seconds (showing "Trying again…"), starts over if an established chat drops, and shows a Retry button once the automatic attempts are used up.
+
+**Verified 2026-12-28 on both phones:** chat retry (D-085) reconnects on its own after the other phone's Bluetooth is switched off and back on.

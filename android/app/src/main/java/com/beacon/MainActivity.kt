@@ -28,11 +28,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +51,7 @@ import com.beacon.data.MessageRepository
 import com.beacon.data.Peer
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
+import com.beacon.wifidirect.WifiDirectPermissions
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -100,6 +103,23 @@ private fun BeaconApp(
     if (!hasPermissions) {
         PermissionNeededContent(onRequestPermissions = { permissionLauncher.launch(BlePermissions.required()) })
         return
+    }
+
+    // D-087: the Wi-Fi Direct permission, asked for once Bluetooth is granted. Not only
+    // the sender needs it: the receiver hosts the transfer's group (D-078), and without
+    // it (NEARBY_WIFI_DEVICES on API 33+) createGroup fails and every incoming file is
+    // declined. Asked once per app session, and not a gate: chat works without it, and
+    // the attach button still asks on demand. Empty on API 26-30, where BLE's location
+    // grant already covers it, so nothing is shown there.
+    val wifiPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
+    var askedForWifiPermission by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!askedForWifiPermission && !WifiDirectPermissions.allGranted(context)) {
+            askedForWifiPermission = true
+            wifiPermissionLauncher.launch(WifiDirectPermissions.required())
+        }
     }
 
     // Discovery's lifecycle is tied to having an identity at all, not to which screen is

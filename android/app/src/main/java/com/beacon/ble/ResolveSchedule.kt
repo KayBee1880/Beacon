@@ -19,6 +19,9 @@ const val RESOLVE_RETRY_AFTER_FAILURE_MS = 10_000L
 // under 3 seconds on real phones.
 const val RESOLVE_TIMEOUT_MS = 15_000L
 
+// D-082: pause between a resolve connection coming up and asking for its service list.
+const val DISCOVER_SERVICES_DELAY_MS = 600L
+
 // How often an advertisement from an already-resolved address may refresh that peer's
 // lastSeenAt in the database. Comfortably inside NEARBY_GRACE_PERIOD_MS (30s), so a peer
 // still in range never drops off the Nearby list between refreshes, without writing to

@@ -157,3 +157,8 @@ Implemented in full per the decisions above: schema (`Message`'s attachment colu
 
 **2026-12-28, verified both ways.** LG G8 → Galaxy S22 and Galaxy S22 → LG G8 photo transfers both arrived and passed the hash check, and both phones open a received photo from the chat (D-083, D-084). Which phone hosts the group follows who is receiving: the S22 hosted on 5 GHz, the LG on 2.4 GHz, and both joins worked. Not yet tried: large files, non-image types, a transfer interrupted partway, or a phone that's also on a Wi-Fi network on a band the other can't use.
 
+**2026-12-28, interrupted transfers (D-086):** at startup, any attachment still marked as on its way (incoming Waiting or Receiving…, outgoing Sending or Sent) is marked Failed, and an incoming one's partial file is deleted. Background text retry no longer picks up attachments.
+
+**2026-12-28, receiver permission (D-087):** receiving needs the Wi-Fi Direct permission too, since the receiver hosts the group (§3, D-078); §8 and §10 had assumed only the sender did. A reinstall wiped the S22's grant and every incoming file was declined. The permission is now asked for once right after the Bluetooth permissions, and a receiver without it logs why it declined.
+
+**Verified 2026-12-28 on both phones:** an attachment left mid-transfer shows Failed after a restart (D-086), and photos still go through both ways on the same build.
