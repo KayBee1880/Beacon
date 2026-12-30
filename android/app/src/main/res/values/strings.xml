@@ -7,43 +7,63 @@
     <string name="setup_create_button">Create Identity</string>
     <string name="setup_create_button_creating">Creating…</string>
 
-    <string name="nearby_title">Nearby</string>
-    <string name="nearby_signed_in_as">Signed in as %1$s</string>
-    <string name="nearby_empty">No peers nearby yet.</string>
-
     <string name="permission_title">Bluetooth permission needed</string>
     <string name="permission_description">Beacon needs Bluetooth permission to discover nearby peers. Nothing is sent anywhere until you grant it.</string>
     <string name="permission_grant_button">Grant Permissions</string>
 
-    <string name="signal_strong">Strong</string>
-    <string name="signal_medium">Medium</string>
-    <string name="signal_weak">Weak</string>
+    <string name="action_back">Back</string>
+    <string name="time_today">Today</string>
+    <string name="time_yesterday">Yesterday</string>
 
-    <string name="chat_back_button">Back</string>
+    <string name="signal_strong">Strong signal</string>
+    <string name="signal_medium">Medium signal</string>
+    <string name="signal_weak">Weak signal</string>
+
+    <string name="nav_chats">Chats</string>
+    <string name="nav_mesh">Mesh</string>
+    <string name="nav_you">You</string>
+
+    <string name="chats_wordmark">Beacon</string>
+    <string name="around_you_title">Around you</string>
+    <string name="around_you_person_description">%1$s, in range, %2$s</string>
+    <string name="around_you_empty_title">Looking for people nearby</string>
+    <string name="around_you_empty_body">Anyone with Beacon open close by shows up here.</string>
+    <string name="chats_filter_all">All</string>
+    <string name="chats_filter_in_range">In range</string>
+    <string name="chats_filter_out_of_range">Out of range</string>
+    <string name="chats_empty_title">No chats yet</string>
+    <string name="chats_empty_body">Tap someone above to start a chat. Messages go phone to phone, no internet needed.</string>
+    <string name="chats_filter_empty_title">Nothing here</string>
+    <string name="chats_filter_empty_body">No chats match this filter right now.</string>
+    <string name="chats_tag_via_mesh">via mesh</string>
+    <string name="chats_preview_empty">No messages yet</string>
+    <string name="chats_preview_photo">Photo</string>
+    <string name="chats_preview_file">File</string>
+
     <string name="chat_status_connecting">Connecting…</string>
     <string name="chat_status_handshaking">Verifying peer…</string>
     <string name="chat_status_ready">Connected</string>
     <string name="chat_status_failed">Connection failed</string>
     <string name="chat_status_disconnected">Disconnected</string>
     <string name="chat_status_retrying">Trying again…</string>
+    <string name="chat_status_with_signal">%1$s · %2$s</string>
+    <string name="chat_status_mesh">Out of range · messages go through the mesh</string>
     <string name="chat_retry_button">Retry</string>
+    <string name="chat_message_copied">Message copied</string>
+    <string name="chat_message_clip_label">Beacon message</string>
     <string name="chat_message_hint">Message</string>
+    <string name="chat_message_hint_waiting">You can send once connected</string>
+    <string name="chat_message_hint_mesh">Message, sent through the mesh</string>
     <string name="chat_send_button">Send</string>
-    <string name="chat_empty">No messages yet.</string>
+    <string name="chat_attach_description">Attach a photo or file</string>
+    <string name="chat_empty_greeting">No messages yet. Say hi to %1$s.</string>
+    <string name="chat_encryption_notice">End-to-end encrypted. Phone to phone, no internet.</string>
 
     <string name="message_status_sending">Sending…</string>
     <string name="message_status_sent">Sent</string>
     <string name="message_status_delivered">Delivered</string>
     <string name="message_status_failed">Failed</string>
 
-    <string name="nav_nearby">Nearby</string>
-    <string name="nav_conversations">Conversations</string>
-    <string name="nav_mesh">Mesh</string>
-
-    <string name="conversations_title">Conversations</string>
-    <string name="conversations_empty">No conversations yet.</string>
-
-    <string name="chat_attach_button">Attach</string>
     <string name="attachment_state_local">Sent</string>
     <string name="attachment_state_offered">Waiting</string>
     <string name="attachment_state_transferring">Receiving…</string>
@@ -54,15 +74,38 @@
     <string name="attachment_missing">This file is no longer on this phone</string>
 
     <string name="mesh_title">Mesh</string>
-    <string name="mesh_empty">No peers known yet.</string>
+    <string name="mesh_subtitle">Everyone your phone can reach, directly or through other phones</string>
+    <string name="mesh_empty_title">No one yet</string>
+    <string name="mesh_empty_body">People show up here once your phone meets them nearby or hears of them through the mesh.</string>
     <string name="mesh_you_label">You</string>
+    <string name="mesh_section_in_range">In range now</string>
     <string name="mesh_section_recently_direct">Recently nearby</string>
     <string name="mesh_section_mesh_only">Known via mesh</string>
+    <string name="mesh_row_in_range">In range</string>
+    <string name="mesh_row_last_seen">Last nearby %1$s</string>
+    <string name="mesh_row_via_mesh">Reachable through other phones</string>
+    <string name="mesh_legend_strong">Strong</string>
+    <string name="mesh_legend_medium">Medium</string>
+    <string name="mesh_legend_weak">Weak</string>
 
-    <string name="nearby_diagnostics_button">Diagnostics</string>
+    <string name="profile_title">You</string>
+    <string name="profile_id_label">Your Beacon ID</string>
+    <string name="profile_how_title">How Beacon works</string>
+    <string name="profile_how_direct_title">Phone to phone</string>
+    <string name="profile_how_direct_body">Messages travel over Bluetooth, and files over Wi-Fi Direct. No internet, no servers, no account.</string>
+    <string name="profile_how_encrypted_title">End-to-end encrypted</string>
+    <string name="profile_how_encrypted_body">Only you and the person you\'re talking to can read your messages.</string>
+    <string name="profile_how_mesh_title">Carried by the mesh</string>
+    <string name="profile_how_mesh_body">When someone is out of range, other Beacon phones pass your message along, still encrypted.</string>
+    <string name="profile_appearance_title">Appearance</string>
+    <string name="profile_theme_system">System</string>
+    <string name="profile_theme_light">Light</string>
+    <string name="profile_theme_dark">Dark</string>
+    <string name="profile_diagnostics_body">Connection log and message counts</string>
+
     <string name="diagnostics_title">Diagnostics</string>
     <string name="diagnostics_section_identity">Identity</string>
-    <string name="diagnostics_fingerprint">Key: %1$s…</string>
+    <string name="diagnostics_fingerprint">Beacon ID: %1$s</string>
     <string name="diagnostics_section_peers">Peers</string>
     <string name="diagnostics_peers_total">Known: %1$d</string>
     <string name="diagnostics_peers_direct">Nearby now: %1$d</string>
@@ -77,4 +120,41 @@
     <string name="diagnostics_section_log">Recent log</string>
     <string name="diagnostics_refresh_button">Refresh</string>
     <string name="diagnostics_log_empty">Nothing logged yet.</string>
+
+    <!-- D-094: contact cards -->
+    <string name="chats_add_contact">Add contact</string>
+    <string name="profile_share_title">Share my contact</string>
+    <string name="profile_share_body">QR code or link, so people can reach you anywhere</string>
+
+    <string name="share_title">My contact</string>
+    <string name="share_qr_description">QR code with your Beacon contact</string>
+    <string name="share_explainer">Someone with Beacon can scan this code to add you. Far apart? Share your link, or this code as a picture. They can then message you even when you\'re far apart, carried by the mesh.</string>
+    <string name="share_link_button">Share link</string>
+    <string name="share_picture_button">Share QR picture</string>
+    <string name="share_picture_text">Add me on Beacon: save this picture, then in Beacon go to Add contact and tap Choose a QR picture.</string>
+    <string name="share_picture_failed">Couldn\'t make the QR picture. Share the link instead.</string>
+    <string name="share_copy_button">Copy link</string>
+    <string name="share_copied">Link copied</string>
+    <string name="share_text">Add me on Beacon: copy this whole message, then in Beacon go to Add contact and tap Paste.\n\n%1$s</string>
+
+    <string name="add_title">Add contact</string>
+    <string name="add_scan_button">Scan QR code</string>
+    <string name="add_scan_prompt">Point the camera at a Beacon QR code</string>
+    <string name="add_pick_image_button">Choose a QR picture</string>
+    <string name="add_error_no_qr">No Beacon QR code in that picture. Choose the QR picture someone shared with you, or a screenshot of their code.</string>
+    <string name="add_or_paste">Or paste a link someone sent you</string>
+    <string name="add_link_label">beacon://contact link</string>
+    <string name="add_paste_button">Paste</string>
+    <string name="add_check_button">Check link</string>
+    <string name="add_confirm_title">Add %1$s?</string>
+    <string name="add_confirm_title_known">%1$s is already in your contacts</string>
+    <string name="add_confirm_body">Check this ID with them if you can. It\'s the same one their You tab shows, and nobody else can make a card with it.</string>
+    <string name="add_confirm_button">Add and message</string>
+    <string name="add_open_chat_button">Open chat</string>
+    <string name="add_cancel_button">Cancel</string>
+    <string name="add_error_not_beacon">That isn\'t a Beacon contact link.</string>
+    <string name="add_error_version">This card comes from a newer version of Beacon. Update the app and try again.</string>
+    <string name="add_error_malformed">This link is incomplete or damaged. Ask for it again.</string>
+    <string name="add_error_signature">This card doesn\'t check out. It may have been changed, so it wasn\'t added.</string>
+    <string name="add_error_own">That\'s your own contact card.</string>
 </resources>

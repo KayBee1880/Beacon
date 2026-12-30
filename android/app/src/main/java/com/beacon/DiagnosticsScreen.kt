@@ -2,6 +2,7 @@ package com.beacon
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,10 +36,12 @@ import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.diagnostics.BeaconLog
 import com.beacon.diagnostics.LogEntry
 import com.beacon.diagnostics.LogLevel
+import com.beacon.ui.BackHeader
+import com.beacon.ui.beaconIdOf
 import java.text.DateFormat
 import java.util.Date
 
-// docs/11 §3 (D-053): a flat overlay reachable from PeerDiscoveryScreen, not a fourth
+// docs/11 §3 (D-053): a flat overlay, opened from the You tab since D-088, not its own
 // top-level tab, the same one-level-deep navigation the whole app has kept since D-026.
 // Every number here is read locally, once (a snapshot, not a live dashboard, refreshed
 // on demand) or from BeaconLog's own in-memory buffer; nothing here ever leaves the
@@ -70,19 +73,18 @@ fun DiagnosticsScreen(
     val recentlyDirect = peers.count { classifyReachability(it, now) == PeerReachability.RECENTLY_DIRECT }
     val meshOnly = peers.count { classifyReachability(it, now) == PeerReachability.MESH_ONLY }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text(stringResource(R.string.chat_back_button)) }
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.diagnostics_title), style = MaterialTheme.typography.headlineSmall)
-        }
-        Spacer(Modifier.height(16.dp))
+    Column(modifier = Modifier.fillMaxSize()) {
+        BackHeader(title = stringResource(R.string.diagnostics_title), onBack = onBack)
 
-        LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            contentPadding = PaddingValues(vertical = 16.dp)
+        ) {
             item {
                 DiagnosticsSection(stringResource(R.string.diagnostics_section_identity)) {
                     Text(identity.displayName)
-                    Text(stringResource(R.string.diagnostics_fingerprint, identity.publicKey.take(16)))
+                    Text(stringResource(R.string.diagnostics_fingerprint, beaconIdOf(identity.publicKey)))
                 }
             }
             item {

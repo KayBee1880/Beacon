@@ -133,6 +133,41 @@ class MessageRepositoryTest {
         assertEquals(touchedAtFirstDelivery, requireNotNull(conversationDao.get(conversationId)).lastMessageAt)
     }
 
+    // D-101: what an open chat resends the moment it connects. Backoff doesn't hold a
+    // message back here, but delivered, failed, incoming, other chats' and attachment
+    // rows never come back.
+    @Test
+    fun `getUndeliveredTextForConversation returns unconfirmed text whatever its backoff`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val conversationId = UUID.randomUUID().toString()
+        val inMesh = outgoingMessage(conversationId = conversationId).copy(status = MessageStatus.SENT)
+        val backingOff = outgoingMessage(retryCount = 2, conversationId = conversationId)
+            .copy(nextRetryAt = System.currentTimeMillis() + 60_000L)
+        val delivered = outgoingMessage(conversationId = conversationId).copy(status = MessageStatus.DELIVERED)
+        val failed = outgoingMessage(conversationId = conversationId).copy(status = MessageStatus.FAILED)
+        val incoming = outgoingMessage(conversationId = conversationId).copy(direction = MessageDirection.INCOMING)
+        val attachment = outgoingMessage(conversationId = conversationId).copy(attachmentState = AttachmentState.LOCAL)
+        val otherChat = outgoingMessage()
+        messageDao.stored.addAll(listOf(inMesh, backingOff, delivered, failed, incoming, attachment, otherChat))
+
+        val undelivered = repository.getUndeliveredTextForConversation(conversationId)
+
+        assertEquals(setOf(inMesh.id, backingOff.id), undelivered.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `markSent never turns a delivered message back into sent`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val message = outgoingMessage()
+        messageDao.stored.add(message)
+        repository.markDelivered(message)
+
+        val result = repository.markSent(message)
+
+        assertEquals(MessageStatus.DELIVERED, result.status)
+        assertEquals(MessageStatus.DELIVERED, requireNotNull(messageDao.get(message.id)).status)
+    }
+
     // D-086: the startup cleanup's logic, on the in-memory fake. The real SQL is covered
     // by BeaconDatabaseTest.interruptedAttachmentsFailAtStartupAndAreNeverRetriedAsText.
     @Test
@@ -163,5 +198,170 @@ class MessageRepositoryTest {
         assertEquals(AttachmentState.RECEIVED, messageDao.stored.single { it.id == received.id }.attachmentState)
         assertEquals(MessageStatus.FAILED, messageDao.stored.single { it.id == sending.id }.status)
         assertEquals(MessageStatus.DELIVERED, messageDao.stored.single { it.id == delivered.id }.status)
+    }
+
+    // Milestone 16 (D-095): writing to someone out of range. Only the paths that stop
+    // before building an envelope run here; building one signs with IdentityKeyStore
+    // (AndroidKeyStore), which only a device has (D-057).
+    private class MeshFixture {
+        val messageDao = FakeMessageDao()
+        val conversationDao = FakeConversationDao()
+        val peerDao = FakePeerDao()
+        val relayEnvelopeDao = FakeRelayEnvelopeDao()
+        val repository = MessageRepository(
+            messageDao,
+            conversationDao,
+            PeerRepository(peerDao),
+            RelayEnvelopeRepository(relayEnvelopeDao),
+            IdentityRepository(FakeIdentityDao())
+        )
+        val conversationId = UUID.randomUUID().toString()
+
+        fun addPeer(encryptionPublicKey: String?) {
+            peerDao.stored.add(Peer("peer-id", "Ama", 0L, 0L, encryptionPublicKey))
+            conversationDao.stored.add(Conversation(conversationId, peerId = "peer-id", createdAt = 0L, lastMessageAt = 0L))
+        }
+    }
+
+    @Test
+    fun `sendThroughMesh with no key for the peer saves the message as FAILED`() = runTest {
+        val fixture = MeshFixture()
+        fixture.addPeer(encryptionPublicKey = null)
+
+        val message = fixture.repository.sendThroughMesh(fixture.conversationId, "hello")
+
+        assertEquals(MessageStatus.FAILED, message.status)
+        assertEquals(MessageStatus.FAILED, fixture.messageDao.stored.single().status)
+        assertEquals("hello", fixture.messageDao.stored.single().content)
+        assertEquals(0, fixture.relayEnvelopeDao.count())
+    }
+
+    @Test
+    fun `sendThroughMesh with a key but no identity of our own saves the message as FAILED`() = runTest {
+        val fixture = MeshFixture()
+        fixture.addPeer(encryptionPublicKey = "ama-enc")
+
+        val message = fixture.repository.sendThroughMesh(fixture.conversationId, "hello")
+
+        assertEquals(MessageStatus.FAILED, message.status)
+        assertEquals(0, fixture.relayEnvelopeDao.count())
+    }
+
+    @Test
+    fun `canSendThroughMesh needs the peer's encryption key`() = runTest {
+        val withoutKey = MeshFixture().apply { addPeer(encryptionPublicKey = null) }
+        val withKey = MeshFixture().apply { addPeer(encryptionPublicKey = "ama-enc") }
+
+        assertFalse(withoutKey.repository.canSendThroughMesh(withoutKey.conversationId))
+        assertTrue(withKey.repository.canSendThroughMesh(withKey.conversationId))
+        assertFalse(withKey.repository.canSendThroughMesh("no-such-conversation"))
+    }
+
+    @Test
+    fun `first failed direct attempt without a key keeps retrying directly`() = runTest {
+        val fixture = MeshFixture()
+        fixture.addPeer(encryptionPublicKey = null)
+        val message = outgoingMessage(conversationId = fixture.conversationId)
+        fixture.messageDao.stored.add(message)
+
+        val retried = fixture.repository.scheduleRetry(message)
+
+        assertEquals(MessageStatus.SENDING, retried.status)
+        assertEquals(1, retried.retryCount)
+        assertEquals(0, fixture.relayEnvelopeDao.count())
+    }
+
+    @Test
+    fun `delivery removes this phone's own mesh copy of an outgoing message`() = runTest {
+        val fixture = MeshFixture()
+        val message = outgoingMessage(conversationId = fixture.conversationId).copy(status = MessageStatus.SENT)
+        fixture.messageDao.stored.add(message)
+        fixture.relayEnvelopeDao.insert(meshCopyOf(message.id))
+        fixture.relayEnvelopeDao.insert(meshCopyOf("someone-elses-message"))
+
+        fixture.repository.markDelivered(message)
+
+        assertEquals(listOf("someone-elses-message"), fixture.relayEnvelopeDao.getAllIds())
+    }
+
+    private fun meshCopyOf(messageId: String) = RelayEnvelope(
+        messageId = messageId,
+        originSenderId = "me",
+        originDisplayName = "Me",
+        finalRecipientId = "peer-id",
+        senderEphemeralPublicKey = byteArrayOf(1),
+        senderEphemeralPublicKeySignature = byteArrayOf(2),
+        originEncryptionPublicKey = "my-enc",
+        originEncryptionPublicKeySignature = "my-enc-signature",
+        ciphertext = byteArrayOf(3),
+        kind = RelayEnvelopeKind.MESSAGE,
+        ackedMessageId = null,
+        hopCount = 0,
+        createdAt = System.currentTimeMillis(),
+        receivedAt = System.currentTimeMillis()
+    )
+
+    // D-102: what an open chat offers again. Only this conversation's own attachments that
+    // failed, oldest first, and only while the sender's copy of the file is still here.
+    @Test
+    fun `getFailedOutgoingAttachments lists this chat's failed attachments that still have their file`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val conversationId = UUID.randomUUID().toString()
+        val file = File.createTempFile("beacon-photo", null).apply { deleteOnExit() }
+        fun attachment(createdAt: Long, status: MessageStatus, path: String? = file.absolutePath, conversation: String = conversationId) =
+            outgoingMessage(conversationId = conversation).copy(
+                status = status,
+                createdAt = createdAt,
+                attachmentState = AttachmentState.LOCAL,
+                attachmentLocalPath = path
+            )
+        val newerFailed = attachment(2_000L, MessageStatus.FAILED)
+        val olderFailed = attachment(1_000L, MessageStatus.FAILED)
+        val fileGone = attachment(3_000L, MessageStatus.FAILED, path = file.absolutePath + "-missing")
+        val delivered = attachment(4_000L, MessageStatus.DELIVERED)
+        val otherChat = attachment(5_000L, MessageStatus.FAILED, conversation = UUID.randomUUID().toString())
+        val failedText = outgoingMessage(conversationId = conversationId).copy(status = MessageStatus.FAILED)
+        messageDao.stored.addAll(listOf(newerFailed, olderFailed, fileGone, delivered, otherChat, failedText))
+
+        assertEquals(
+            listOf(olderFailed.id, newerFailed.id),
+            repository.getFailedOutgoingAttachments(conversationId).map { it.id }
+        )
+    }
+
+    @Test
+    fun `prepareAttachmentResend puts a failed attachment back to sending`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val failed = outgoingMessage().copy(status = MessageStatus.FAILED, attachmentState = AttachmentState.LOCAL)
+        messageDao.stored.add(failed)
+
+        repository.prepareAttachmentResend(failed)
+
+        assertEquals(MessageStatus.SENDING, messageDao.get(failed.id)?.status)
+    }
+
+    // D-102: the sender offers a photo again after its own try failed, which can happen
+    // even though the file arrived. The receiver keeps the row it has, Received included.
+    @Test
+    fun `an attachment offered again keeps the row this phone already has`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val conversationId = UUID.randomUUID().toString()
+        suspend fun offer() = repository.receiveIncomingAttachmentOffer(
+            conversationId = conversationId,
+            messageId = "photo-1",
+            fileName = "photo.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 10L,
+            contentHash = ByteArray(32),
+            localPath = "/attachments/photo-1"
+        )
+        val first = offer()
+        repository.markAttachmentState(first, AttachmentState.RECEIVED)
+
+        val second = offer()
+
+        assertEquals(AttachmentState.RECEIVED, second.attachmentState)
+        assertEquals(first.createdAt, second.createdAt)
+        assertEquals(1, messageDao.stored.count { it.id == "photo-1" })
     }
 }

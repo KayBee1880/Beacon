@@ -1,67 +1,213 @@
 package com.beacon
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.beacon.ble.PeerDiscovery
 import com.beacon.data.Conversation
 import com.beacon.data.ConversationRepository
+import com.beacon.data.Message
+import com.beacon.data.MessageDirection
+import com.beacon.data.MessageRepository
 import com.beacon.data.Peer
 import com.beacon.data.PeerRepository
+import com.beacon.ui.Avatar
+import com.beacon.ui.AvatarRing
+import com.beacon.ui.BeaconColors
+import com.beacon.ui.BeaconIcons
+import com.beacon.ui.EmptyState
+import com.beacon.ui.FilterPill
+import com.beacon.ui.PresenceDot
+import com.beacon.ui.RingedAvatar
+import com.beacon.ui.TabHeader
+import com.beacon.ui.Tag
+import com.beacon.ui.formatListTime
 import kotlinx.coroutines.flow.combine
-import java.text.DateFormat
-import java.util.Date
 
-private data class ConversationUiState(val conversation: Conversation, val peer: Peer)
+private data class ChatRowState(
+    val conversation: Conversation,
+    val peer: Peer,
+    val latest: Message?,
+    val reachability: PeerReachability
+)
 
-// Milestone 5: ConversationRepository.observeAll() (docs/02, written in Milestone 1) had
-// no caller anywhere in the UI until this screen: the only way to reach a chat before
-// this was tapping a currently-nearby peer, which made history for anyone out of range
-// completely unreachable even though every message was already sitting in the database.
+private data class AroundYouPeer(val peer: Peer, val signal: SignalStrength)
+
+// D-091: the chat list's folders. Reach, not read state: Beacon doesn't track unread yet.
+private enum class ChatFilter { ALL, IN_RANGE, OUT_OF_RANGE }
+
+// D-088: the Chats tab, Beacon's home screen. The old Nearby list (Milestone 2's
+// PeerDiscoveryScreen) is now the "Around you" row of ringed avatars across the top, so the
+// people you can reach right now and the conversations you already have sit on one
+// screen. Below it, every conversation (Milestone 5) with its newest message (D-090).
 @Composable
 fun ConversationsScreen(
     conversationRepository: ConversationRepository,
+    messageRepository: MessageRepository,
     peerRepository: PeerRepository,
-    onConversationSelected: (Peer) -> Unit
+    peerDiscovery: PeerDiscovery,
+    onPeerSelected: (Peer) -> Unit,
+    onAddContact: () -> Unit
 ) {
-    val conversations by remember(conversationRepository, peerRepository) {
-        combine(conversationRepository.observeAll(), peerRepository.observeAll()) { conversations, peers ->
+    val aroundYou by remember(peerRepository, peerDiscovery) {
+        combine(peerRepository.observeAll(), peerDiscovery.rssiByPeerId) { peers, rssiByPeerId ->
+            val now = System.currentTimeMillis()
+            peers
+                .filter { classifyReachability(it, now) == PeerReachability.DIRECT }
+                .map { peer -> AroundYouPeer(peer, bucketRssi(rssiByPeerId[peer.id] ?: Int.MIN_VALUE)) }
+                .sortedBy { it.signal.ordinal }
+        }
+    }.collectAsState(initial = emptyList())
+
+    val rows by remember(conversationRepository, peerRepository, messageRepository) {
+        combine(
+            conversationRepository.observeAll(),
+            peerRepository.observeAll(),
+            messageRepository.observeLatestByConversation()
+        ) { conversations, peers, latestByConversation ->
+            val now = System.currentTimeMillis()
             val peersById = peers.associateBy { it.id }
             // mapNotNull, not a forced lookup: the FK cascade (Conversation -> Peer,
             // ON DELETE CASCADE) means a Conversation should never outlive its Peer row,
-            // but these are two independent Flows that don't emit in lockstep, so a brief
-            // inconsistency between them costs nothing to guard against defensively.
+            // but these are independent Flows that don't emit in lockstep, so a brief
+            // inconsistency between them costs nothing to guard against.
             conversations.mapNotNull { conversation ->
-                peersById[conversation.peerId]?.let { peer -> ConversationUiState(conversation, peer) }
+                peersById[conversation.peerId]?.let { peer ->
+                    ChatRowState(conversation, peer, latestByConversation[conversation.id], classifyReachability(peer, now))
+                }
             }
         }
     }.collectAsState(initial = emptyList())
 
-    Column(modifier = Modifier.fillMaxSize().padding(24.dp)) {
-        Text(stringResource(R.string.conversations_title), style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(16.dp))
-        if (conversations.isEmpty()) {
-            Text(stringResource(R.string.conversations_empty))
+    var filter by rememberSaveable { mutableStateOf(ChatFilter.ALL) }
+    val visibleRows = when (filter) {
+        ChatFilter.ALL -> rows
+        ChatFilter.IN_RANGE -> rows.filter { it.reachability == PeerReachability.DIRECT }
+        ChatFilter.OUT_OF_RANGE -> rows.filter { it.reachability != PeerReachability.DIRECT }
+    }
+
+    LazyColumn(modifier = Modifier.fillMaxSize()) {
+        item(key = "header") {
+            TabHeader(title = stringResource(R.string.chats_wordmark), wordmark = true) {
+                // D-094: add someone from their QR code or link.
+                IconButton(onClick = onAddContact) {
+                    Icon(
+                        BeaconIcons.AddPerson,
+                        contentDescription = stringResource(R.string.chats_add_contact),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+        item(key = "around-you") {
+            AroundYouRow(aroundYou, onPeerSelected)
+        }
+        item(key = "filters") {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+            ) {
+                item {
+                    FilterPill(stringResource(R.string.chats_filter_all), filter == ChatFilter.ALL) { filter = ChatFilter.ALL }
+                }
+                item {
+                    FilterPill(stringResource(R.string.chats_filter_in_range), filter == ChatFilter.IN_RANGE) { filter = ChatFilter.IN_RANGE }
+                }
+                item {
+                    FilterPill(stringResource(R.string.chats_filter_out_of_range), filter == ChatFilter.OUT_OF_RANGE) { filter = ChatFilter.OUT_OF_RANGE }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        if (visibleRows.isEmpty()) {
+            item(key = "empty") {
+                if (rows.isEmpty()) {
+                    EmptyState(
+                        icon = BeaconIcons.Chats,
+                        title = stringResource(R.string.chats_empty_title),
+                        body = stringResource(R.string.chats_empty_body)
+                    )
+                } else {
+                    EmptyState(
+                        icon = BeaconIcons.Chats,
+                        title = stringResource(R.string.chats_filter_empty_title),
+                        body = stringResource(R.string.chats_filter_empty_body)
+                    )
+                }
+            }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(conversations, key = { it.conversation.id }) { state ->
-                    ConversationRow(state, onClick = { onConversationSelected(state.peer) })
+            items(visibleRows, key = { it.conversation.id }) { row ->
+                ChatRow(row, onClick = { onPeerSelected(row.peer) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun AroundYouRow(peers: List<AroundYouPeer>, onPeerSelected: (Peer) -> Unit) {
+    Column(modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)) {
+        Text(
+            stringResource(R.string.around_you_title),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+        )
+        if (peers.isEmpty()) {
+            LookingForPeople()
+        } else {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(peers, key = { it.peer.id }) { nearby ->
+                    AroundYouPerson(nearby, onClick = { onPeerSelected(nearby.peer) })
                 }
             }
         }
@@ -69,16 +215,152 @@ fun ConversationsScreen(
 }
 
 @Composable
-private fun ConversationRow(state: ConversationUiState, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        horizontalArrangement = Arrangement.SpaceBetween
+private fun AroundYouPerson(nearby: AroundYouPeer, onClick: () -> Unit) {
+    val description = stringResource(R.string.around_you_person_description, nearby.peer.displayName, signalStrengthText(nearby.signal))
+    Column(
+        modifier = Modifier
+            .width(72.dp)
+            .clickable(onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(state.peer.displayName)
-        Text(formatTimestamp(state.conversation.lastMessageAt), style = MaterialTheme.typography.bodySmall)
+        RingedAvatar(nearby.peer.id, nearby.peer.displayName, size = 64.dp, ring = AvatarRing.IN_RANGE)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            nearby.peer.displayName,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
     }
 }
 
-// D-028: name + timestamp only, deliberately no message preview text; see docs/06 §4.
-private fun formatTimestamp(epochMillis: Long): String =
-    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(epochMillis))
+// Shown while nobody is in range: a softly pulsing dashed ring, so it reads as "still
+// looking" rather than as an error.
+@Composable
+private fun LookingForPeople() {
+    val pulse by rememberInfiniteTransition(label = "looking").animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
+        label = "looking-alpha"
+    )
+    val faint = BeaconColors.Faint
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .drawBehind {
+                    val strokePx = 2.5.dp.toPx()
+                    drawCircle(
+                        color = faint,
+                        radius = (size.minDimension - strokePx) / 2f,
+                        style = Stroke(width = strokePx, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 7f)))
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                BeaconIcons.Broadcast,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(26.dp).alpha(pulse)
+            )
+        }
+        Spacer(Modifier.width(14.dp))
+        Column {
+            Text(stringResource(R.string.around_you_empty_title), style = MaterialTheme.typography.titleSmall)
+            Text(
+                stringResource(R.string.around_you_empty_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatRow(row: ChatRowState, onClick: () -> Unit) {
+    val context = LocalContext.current
+    val inRange = row.reachability == PeerReachability.DIRECT
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box {
+            Avatar(row.peer.id, row.peer.displayName, size = 54.dp)
+            if (inRange) {
+                PresenceDot(
+                    color = BeaconColors.Online,
+                    outline = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    row.peer.displayName,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    formatListTime(context, row.conversation.lastMessageAt),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (row.reachability == PeerReachability.MESH_ONLY) {
+                    Tag(stringResource(R.string.chats_tag_via_mesh))
+                    Spacer(Modifier.width(6.dp))
+                }
+                PreviewLine(row.latest)
+            }
+        }
+    }
+}
+
+// D-090: the newest message, one line. Your own messages lead with their delivery tick,
+// attachments with a photo or file icon and "Photo" or the file's name.
+@Composable
+private fun PreviewLine(latest: Message?) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    if (latest == null) {
+        Text(stringResource(R.string.chats_preview_empty), style = MaterialTheme.typography.bodyMedium, color = muted, maxLines = 1)
+        return
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (latest.direction == MessageDirection.OUTGOING) {
+            MessageStatusIcon(latest.status, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(4.dp))
+        }
+        val text = if (latest.attachmentState != null) {
+            val isImage = latest.attachmentMimeType?.startsWith("image/") == true
+            Icon(
+                if (isImage) BeaconIcons.Image else BeaconIcons.File,
+                contentDescription = null,
+                tint = muted,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            if (isImage) stringResource(R.string.chats_preview_photo) else latest.attachmentFileName ?: stringResource(R.string.chats_preview_file)
+        } else {
+            latest.content
+        }
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}

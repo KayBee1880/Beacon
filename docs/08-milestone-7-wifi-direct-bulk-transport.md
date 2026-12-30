@@ -87,6 +87,8 @@ Not yet built: any way to pick, send, receive, or store a file; any second trans
 
 **Revisit when:** real usage shows attachments failing mid-transfer often enough that always restarting from zero is genuinely painful, not preemptively.
 
+**Update (Milestone 16, D-102):** the "no automatic retry" part no longer holds. An open, connected chat now offers failed attachments again on its own (docs/17 §3). Each try still starts from zero.
+
 ## 8. Permissions
 
 **Decision:** `ACCESS_WIFI_STATE`/`CHANGE_WIFI_STATE` (needed for `WifiP2pManager` at any API level), `NEARBY_WIFI_DEVICES` with `usesPermissionFlags="neverForLocation"` on API 33+ (Beacon never derives physical location from any radio, so the same flag `BLUETOOTH_SCAN` already uses applies here for the same reason), and `ACCESS_FINE_LOCATION` extended to cover API 31 and 32 specifically, the gap between BLE no longer requiring it (API 31+, already reflected in the existing `maxSdkVersion="30"` cap) and `NEARBY_WIFI_DEVICES` existing at all (API 33+). Wi-Fi Direct discovery genuinely still requires location permission on exactly those two API levels; this is a real, separate requirement from BLE's own, not an oversight in the existing manifest.

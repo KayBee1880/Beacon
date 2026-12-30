@@ -1,0 +1,11 @@
+<resources>
+    <!-- D-093: when the phone is in dark mode, the window starts dark, so the app doesn't
+         flash white before its first frame. BeaconTheme then sets the bars to match the
+         theme the user actually picked. Night beats the API 27 folder, so this applies on
+         every version. -->
+    <style name="Theme.Beacon" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/beacon_dark_surface</item>
+        <item name="android:statusBarColor">@color/beacon_dark_surface</item>
+        <item name="android:navigationBarColor">@color/beacon_dark_surface</item>
+    </style>
+</resources>

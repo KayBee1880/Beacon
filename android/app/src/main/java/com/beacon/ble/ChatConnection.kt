@@ -18,12 +18,16 @@ import com.beacon.data.MessageRepository
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.wifidirect.WifiDirectFileTransfer
+import com.beacon.wifidirect.WifiDirectTransferGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.KeyPair
 import java.util.concurrent.ConcurrentHashMap
@@ -37,6 +41,15 @@ private const val REQUESTED_MTU = 517
 // connect-and-handshake budget, so they see FAILED rather than running out the clock.
 // Provisional, like docs/05's other timing constants, until real-device data says otherwise.
 private const val HANDSHAKE_RESPONSE_TIMEOUT_MS = 10_000L
+
+// D-103: how long an attachment waits for this phone's one Wi-Fi Direct slot. A transfer
+// in the other direction ends within WifiDirectFileTransfer's own timeouts; past this the
+// attachment is marked Failed and the open chat offers it again later (D-102).
+private const val GATE_WAIT_MS = 3 * 60_000L
+private const val GATE_POLL_MS = 1_000L
+// D-103: from sending an offer to its answer. The receiver first hosts a group, which can
+// take up to 30 s (WifiDirectFileTransfer's CONNECTION_TIMEOUT_MS), so this leaves margin.
+private const val OFFER_RESPONSE_TIMEOUT_MS = 45_000L
 
 enum class ChatConnectionState { CONNECTING, HANDSHAKING, READY, FAILED, DISCONNECTED }
 
@@ -101,6 +114,16 @@ class ChatConnection(
     // at a time rather than risking overlapping writeCharacteristic calls.
     private val writeQueue = ArrayDeque<PendingWrite>()
     private var writeInFlight: PendingWrite? = null
+    // D-100: the pieces of writeInFlight still to go. A frame now goes as one or more GATT
+    // writes, each no bigger than this link's MTU allows; the frame counts as written only
+    // once its last piece is.
+    private val inFlightChunks = ArrayDeque<ByteArray>()
+    private var maxValueBytes = DEFAULT_MAX_VALUE_BYTES
+    // D-100: the write queue is touched from coroutines (sends) and from GATT callbacks on
+    // a Binder thread (write completions), so every change to it goes through this lock.
+    private val writeLock = Any()
+    // D-100: notifications from the peer's GATT server arrive in pieces too.
+    private val reassembler = FrameReassembler()
 
     fun connect(device: BluetoothDevice) {
         _state.value = ChatConnectionState.CONNECTING
@@ -117,9 +140,22 @@ class ChatConnection(
         sessionKey = null
         ourEphemeralKeyPair = null
         relayGossipSession = null
+        // D-102: an offer the peer never answered can't be answered now; without this the
+        // photo said Sending until the app restarted, and was never offered again.
+        // NonCancellable: this often runs as the chat screen is closing.
+        val unanswered = pendingOutgoingAttachments.values.toList()
         pendingOutgoingAttachments.clear()
-        writeQueue.clear()
-        writeInFlight = null
+        // D-103: and each gives back the phone's one Wi-Fi Direct slot.
+        unanswered.forEach { WifiDirectTransferGate.release(it.id) }
+        if (unanswered.isNotEmpty()) {
+            scope.launch(NonCancellable) { unanswered.forEach { messageRepository.markFailed(it) } }
+        }
+        synchronized(writeLock) {
+            writeQueue.clear()
+            writeInFlight = null
+            inFlightChunks.clear()
+        }
+        reassembler.reset()
     }
 
     suspend fun sendMessage(message: Message) {
@@ -150,6 +186,24 @@ class ChatConnection(
             messageRepository.markFailed(message)
             return
         }
+        // D-103: one Wi-Fi Direct transfer at a time on this phone, either direction. If
+        // one is under way (a photo arriving, or another being sent), this waits for it,
+        // still showing the clock, rather than tearing its group down.
+        val claimed = withTimeoutOrNull(GATE_WAIT_MS) {
+            while (!WifiDirectTransferGate.tryClaim(message.id)) delay(GATE_POLL_MS)
+            true
+        } == true
+        if (!claimed) {
+            BeaconLog.w(TAG, "Wi-Fi Direct stayed busy; not offering the attachment this time")
+            messageRepository.markFailed(message)
+            return
+        }
+        // The link may have dropped while waiting.
+        if (sessionKey !== key) {
+            WifiDirectTransferGate.release(message.id)
+            messageRepository.markFailed(message)
+            return
+        }
         val offer = AttachmentOffer(
             messageId = message.id,
             fileName = message.attachmentFileName ?: "",
@@ -160,6 +214,16 @@ class ChatConnection(
         pendingOutgoingAttachments[message.id] = message
         val payload = cryptoService.encrypt(key, AttachmentFramePlaintext.encodeOffer(offer))
         enqueueWrite(PendingWrite.AttachmentOfferWrite(ChatFrame.EncryptedAttachmentOffer(payload).encode()))
+        // D-103: an offer the peer never answers (the offer or its answer lost on the way)
+        // used to leave the photo on the clock for as long as the link lasted.
+        scope.launch {
+            delay(OFFER_RESPONSE_TIMEOUT_MS)
+            if (pendingOutgoingAttachments.remove(message.id) != null) {
+                BeaconLog.w(TAG, "No answer to an attachment offer within ${OFFER_RESPONSE_TIMEOUT_MS}ms")
+                WifiDirectTransferGate.release(message.id)
+                messageRepository.markFailed(message)
+            }
+        }
     }
 
     private fun handleAttachmentResponse(frame: ChatFrame.EncryptedAttachmentResponse) {
@@ -169,32 +233,44 @@ class ChatConnection(
         val message = pendingOutgoingAttachments.remove(response.messageId) ?: return
 
         scope.launch {
-            val group = response.group
-            if (!response.accepted || group == null) {
-                messageRepository.markFailed(message)
-                return@launch
+            // D-103: the slot claimed in sendAttachment is given back however this ends.
+            try {
+                val group = response.group
+                if (!response.accepted || group == null) {
+                    // Declined: the other phone was busy with a transfer of its own (D-103)
+                    // or couldn't host a group. The open chat offers it again (D-102).
+                    withContext(NonCancellable) { messageRepository.markFailed(message) }
+                    return@launch
+                }
+                // D-083: Sent while the file is moving; Delivered only once the receiver has
+                // confirmed it got the whole file and its hash matched (D-080). Before this,
+                // the message was marked Delivered as soon as the offer was answered, and the
+                // chat row showed this device's own LOCAL copy as "Sent" whatever happened.
+                val sent = messageRepository.markSent(message)
+                val path = message.attachmentLocalPath
+                val success = path != null && WifiDirectFileTransfer(context).send(group, key, File(path))
+                // D-102: recorded even if the chat closed during the transfer, so the photo
+                // isn't left saying Sent with nothing left to finish or resend it.
+                withContext(NonCancellable) {
+                    if (success) messageRepository.markDelivered(sent) else messageRepository.markFailed(sent)
+                }
+            } finally {
+                WifiDirectTransferGate.release(message.id)
             }
-            // D-083: Sent while the file is moving; Delivered only once the receiver has
-            // confirmed it got the whole file and its hash matched (D-080). Before this,
-            // the message was marked Delivered as soon as the offer was answered, and the
-            // chat row showed this device's own LOCAL copy as "Sent" whatever happened.
-            val sent = messageRepository.markSent(message)
-            val file = File(message.attachmentLocalPath ?: return@launch)
-            val success = WifiDirectFileTransfer(context).send(group, key, file)
-            if (success) messageRepository.markDelivered(sent) else messageRepository.markFailed(sent)
         }
     }
 
     private fun enqueueWrite(write: PendingWrite) {
-        writeQueue.addLast(write)
-        if (writeInFlight == null) processNextWrite()
+        synchronized(writeLock) {
+            writeQueue.addLast(write)
+            if (writeInFlight == null) processNextWrite()
+        }
     }
 
-    @Suppress("DEPRECATION")
+    // Called with writeLock held.
     private fun processNextWrite() {
         val next = writeQueue.removeFirstOrNull() ?: return
-        val characteristic = rxCharacteristic
-        if (characteristic == null) {
+        if (rxCharacteristic == null) {
             failPendingWrite(next)
             processNextWrite()
             return
@@ -207,8 +283,45 @@ class ChatConnection(
             is PendingWrite.Relay -> next.bytes
             is PendingWrite.AttachmentOfferWrite -> next.bytes
         }
-        characteristic.setValue(bytes)
-        gatt?.writeCharacteristic(characteristic)
+        inFlightChunks.clear()
+        inFlightChunks.addAll(FrameChunks.split(bytes, maxValueBytes))
+        writeNextChunk()
+    }
+
+    // Called with writeLock held. D-100: writeCharacteristic returning false means the
+    // write never started and no callback will follow; before this its result was
+    // ignored, which would have stalled the whole queue behind it.
+    @Suppress("DEPRECATION")
+    private fun writeNextChunk() {
+        val chunk = inFlightChunks.removeFirstOrNull() ?: return
+        val characteristic = rxCharacteristic
+        val started = if (characteristic == null) {
+            false
+        } else {
+            characteristic.setValue(chunk)
+            gatt?.writeCharacteristic(characteristic) == true
+        }
+        if (!started) {
+            BeaconLog.w(TAG, "A write to the peer didn't start")
+            finishWriteInFlight(success = false)
+        }
+    }
+
+    // Called with writeLock held: the frame in flight is done, one way or the other.
+    private fun finishWriteInFlight(success: Boolean) {
+        val completed = writeInFlight
+        writeInFlight = null
+        inFlightChunks.clear()
+        if (completed is PendingWrite.OutgoingMessage) {
+            scope.launch {
+                if (success) {
+                    messageRepository.markSent(completed.message)
+                } else {
+                    messageRepository.scheduleRetry(completed.message)
+                }
+            }
+        }
+        processNextWrite()
     }
 
     private fun failPendingWrite(write: PendingWrite) {
@@ -247,6 +360,8 @@ class ChatConnection(
                 gatt.disconnect()
                 return
             }
+            // D-100: frames are cut into pieces that fit this link's MTU.
+            synchronized(writeLock) { maxValueBytes = FrameChunks.maxValueBytesForMtu(mtu) }
             gatt.discoverServices()
         }
 
@@ -298,25 +413,24 @@ class ChatConnection(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            val completed = writeInFlight
-            writeInFlight = null
-            if (completed is PendingWrite.OutgoingMessage) {
-                scope.launch {
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        messageRepository.markSent(completed.message)
-                    } else {
-                        messageRepository.scheduleRetry(completed.message)
-                    }
+            synchronized(writeLock) {
+                if (writeInFlight == null) return
+                when {
+                    status != BluetoothGatt.GATT_SUCCESS -> finishWriteInFlight(success = false)
+                    // D-100: more pieces of this frame to go.
+                    inFlightChunks.isNotEmpty() -> writeNextChunk()
+                    else -> finishWriteInFlight(success = true)
                 }
             }
-            processNextWrite()
         }
 
         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             if (characteristic.uuid != BeaconGattProfile.TX_CHARACTERISTIC_UUID) return
             val value = characteristic.value ?: return
-            when (val frame = ChatFrame.decode(value)) {
+            // D-100: a frame may arrive as several notifications; act once it's whole.
+            val frameBytes = reassembler.accept(value) ?: return
+            when (val frame = ChatFrame.decode(frameBytes)) {
                 is ChatFrame.Handshake -> handleHandshakeResponse(frame)
                 is ChatFrame.EncryptedMessage -> handleMessage(frame)
                 is ChatFrame.EncryptedAck -> handleAck(frame)

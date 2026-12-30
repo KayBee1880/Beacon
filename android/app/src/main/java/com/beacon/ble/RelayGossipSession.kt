@@ -12,6 +12,7 @@ import com.beacon.data.RelayEnvelopeKind
 import com.beacon.data.RelayEnvelopeRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.security.PublicKey
 import java.util.UUID
 import javax.crypto.SecretKey
 
@@ -128,14 +129,33 @@ class RelayGossipSession(
     }
 
     private suspend fun deliverMessage(envelope: RelayEnvelope, plaintext: ByteArray) {
-        peerRepository.recordKnownFromRelay(envelope.originSenderId, envelope.originDisplayName)
+        // D-096: the origin's encryption key, checked once and used twice: stored on their
+        // Peer row so this phone can write back to them through the mesh, and used below
+        // to address the delivery ack. Null if it doesn't verify; the message is still
+        // delivered, it just can't be answered or acked until the key is learned another way.
+        val originEncryptionPublicKey = verifiedOriginEncryptionPublicKey(envelope)
+        peerRepository.recordKnownFromRelay(
+            envelope.originSenderId,
+            envelope.originDisplayName,
+            originEncryptionPublicKey?.let { cryptoService.encodePublicKey(it) }
+        )
         val (messageId, content) = ChatMessagePlaintext.decodeMessage(plaintext)
         val conversation = conversationRepository.getOrCreate(envelope.originSenderId)
         // Milestone 12 (D-061): null means this was a duplicate delivery (an earlier
         // arrival already acked it), only a genuinely new delivery gets a fresh ack.
         val delivered = messageRepository.receiveIncoming(conversation.id, messageId, content) ?: return
-        val ackEnvelope = buildAckEnvelope(envelope, delivered.id) ?: return
-        relayEnvelopeRepository.store(ackEnvelope)
+        if (originEncryptionPublicKey == null) {
+            BeaconLog.w(TAG, "Origin encryption key signature verification failed, dropping ack")
+            return
+        }
+        val ack = buildAckEnvelope(envelope, originEncryptionPublicKey, delivered.id)
+        relayEnvelopeRepository.store(ack)
+        // D-101: offer the ack straight back on this same connection. Inventory is only
+        // announced once, when the connection opens, so before this the ack waited for
+        // the next meeting (at least five minutes, D-034) and the sender saw one tick long
+        // after the message had arrived. The phone that handed this envelope over is
+        // often the sender itself; if it's a relay, it carries the ack on like any other.
+        sendEncrypted(RelayFramePlaintext.encodeIdList(listOf(ack.messageId))) { ChatFrame.EncryptedRelayInventory(it) }
     }
 
     private suspend fun deliverAck(plaintext: ByteArray) {
@@ -143,28 +163,30 @@ class RelayGossipSession(
         messageRepository.getById(ackedMessageId)?.let { messageRepository.markDelivered(it) }
     }
 
+    // Milestone 12 (D-059): the envelope's creator carries their own long-term encryption
+    // key, signed by their identity key; verified against originSenderId, never trusted
+    // on sight, so a relay can't swap in its own key to redirect replies or acks.
+    private fun verifiedOriginEncryptionPublicKey(envelope: RelayEnvelope): PublicKey? =
+        try {
+            cryptoService.decodeAndVerifyEncryptionPublicKey(
+                envelope.originSenderId,
+                envelope.originEncryptionPublicKey,
+                envelope.originEncryptionPublicKeySignature
+            )
+        } catch (e: Exception) {
+            BeaconLog.w(TAG, "Malformed origin encryption key", e)
+            null
+        }
+
     // Milestone 12 (D-059/D-060): the return trip uses the exact same ECDH/HKDF/AES-GCM
     // pipeline as the original message, just addressed the other way, encrypted to the
     // origin's own authenticated encryption key (carried in the envelope being acked, for
-    // exactly this purpose) rather than one learned through discovery. Null means the
-    // origin's embedded key didn't verify, an ack simply isn't sent, the message itself
-    // was already delivered successfully regardless of whether this ack can go out.
-    private fun buildAckEnvelope(originalEnvelope: RelayEnvelope, messageId: String): RelayEnvelope? {
-        val originEncryptionPublicKey = try {
-            cryptoService.decodeAndVerifyEncryptionPublicKey(
-                originalEnvelope.originSenderId,
-                originalEnvelope.originEncryptionPublicKey,
-                originalEnvelope.originEncryptionPublicKeySignature
-            )
-        } catch (e: Exception) {
-            BeaconLog.w(TAG, "Malformed origin encryption key, cannot ack", e)
-            null
-        }
-        if (originEncryptionPublicKey == null) {
-            BeaconLog.w(TAG, "Origin encryption key signature verification failed, dropping ack")
-            return null
-        }
-
+    // exactly this purpose) rather than one learned through discovery.
+    private fun buildAckEnvelope(
+        originalEnvelope: RelayEnvelope,
+        originEncryptionPublicKey: PublicKey,
+        messageId: String
+    ): RelayEnvelope {
         val ephemeralKeyPair = cryptoService.generateEphemeralKeyPair()
         val envelopeKey = cryptoService.deriveEnvelopeKey(ephemeralKeyPair.private, originEncryptionPublicKey)
         val ciphertext = cryptoService.encrypt(envelopeKey, ChatMessagePlaintext.encodeAck(messageId))

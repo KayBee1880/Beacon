@@ -34,11 +34,21 @@ import kotlin.coroutines.resumeWithException
 private const val TRANSFER_PORT = 8988
 private const val SOCKET_TIMEOUT_MS = 15_000
 private const val CONNECTION_TIMEOUT_MS = 30_000L
+// D-099: the sender tries to join the receiver's group up to this many times. On the
+// first real failure the receiver's group was on the air and found by the scan, but the
+// LG never answered the association ("assoc_no_ack_received") and the S22's supplicant
+// gave up after about 13 s. A fresh connect a moment later is the cheap cure.
+private const val JOIN_ATTEMPTS = 3
+// D-099: one join attempt's wait for groupFormed. The supplicant reports its own failure
+// in about 13 s, so 20 s covers a slow success without wasting the retry budget.
+private const val JOIN_ATTEMPT_TIMEOUT_MS = 20_000L
+private const val JOIN_RETRY_DELAY_MS = 2_000L
 // D-078: how long the hosting receiver waits for the sender to join its group and open
 // the data socket. Joining means a scan plus a WPA2 handshake plus DHCP on the sender's
 // side, all after the BLE response arrives, so this is the whole join budget, not just a
-// socket accept.
-private const val ACCEPT_TIMEOUT_MS = 45_000
+// socket accept. D-099: raised from 45 s so all JOIN_ATTEMPTS (3 x 20 s, plus clearing
+// and the pauses between them, plus the data socket retries) fit inside it.
+private const val ACCEPT_TIMEOUT_MS = 90_000
 // D-078: a group client can see groupFormed before DHCP has given it an address, so the
 // first socket connect can fail with the network still unreachable. A few short retries
 // cover that gap without a separate "IP ready" signal.
@@ -147,9 +157,8 @@ class WifiDirectFileTransfer(private val context: Context) {
         if (!isSupported()) return false
         return try {
             removeGroupAndWait()
-            joinGroup(group)
-            val info = awaitConnectionInfo { it.groupFormed && !it.isGroupOwner }
-                ?: throw IllegalStateException("never joined the receiver's group")
+            val info = joinWithRetries(group)
+                ?: throw IllegalStateException("never joined the receiver's group after $JOIN_ATTEMPTS attempts")
             val confirmed = withContext(Dispatchers.IO) {
                 connectDataSocket(info).use { socket -> sendChunks(socket, sessionKey, file) }
             }
@@ -161,6 +170,30 @@ class WifiDirectFileTransfer(private val context: Context) {
         } finally {
             removeGroup()
         }
+    }
+
+    // D-099: one join can fail at the radio level even with the group on the air, so try
+    // again with a clean slate: drop the half-made connection and any group, pause, and
+    // connect again. A connect() refused outright (busy) counts as a failed attempt too.
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private suspend fun joinWithRetries(group: WifiDirectGroup): WifiP2pInfo? {
+        for (attempt in 1..JOIN_ATTEMPTS) {
+            if (attempt > 1) {
+                BeaconLog.w(TAG, "Couldn't join the receiver's group, trying again ($attempt of $JOIN_ATTEMPTS)")
+                cancelConnectAndWait()
+                removeGroupAndWait()
+                delay(JOIN_RETRY_DELAY_MS)
+            }
+            try {
+                joinGroup(group)
+            } catch (e: IllegalStateException) {
+                BeaconLog.w(TAG, "Join attempt $attempt failed: ${e.message}")
+                continue
+            }
+            val info = awaitConnectionInfo(JOIN_ATTEMPT_TIMEOUT_MS) { it.groupFormed && !it.isGroupOwner }
+            if (info != null) return info
+        }
+        return null
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -184,8 +217,11 @@ class WifiDirectFileTransfer(private val context: Context) {
     // A bounded wait for the connection broadcast to report the state this side is after.
     // The broadcast is sticky, so registering can deliver the last known state at once;
     // the predicate is what keeps a stale "no group" from being mistaken for the result.
-    private suspend fun awaitConnectionInfo(isWanted: (WifiP2pInfo) -> Boolean): WifiP2pInfo? =
-        withTimeoutOrNull(CONNECTION_TIMEOUT_MS) {
+    private suspend fun awaitConnectionInfo(
+        timeoutMs: Long = CONNECTION_TIMEOUT_MS,
+        isWanted: (WifiP2pInfo) -> Boolean
+    ): WifiP2pInfo? =
+        withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(receiverContext: Context, intent: Intent) {
@@ -322,6 +358,21 @@ class WifiDirectFileTransfer(private val context: Context) {
     private suspend fun removeGroupAndWait() {
         suspendCancellableCoroutine<Unit> { cont ->
             manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+                override fun onFailure(reason: Int) {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            })
+        }
+    }
+
+    // D-099: before a retry, stops a join the supplicant may still be working on, so the
+    // next connect() isn't refused as busy. Failure here just means nothing was pending.
+    private suspend fun cancelConnectAndWait() {
+        suspendCancellableCoroutine<Unit> { cont ->
+            manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     if (cont.isActive) cont.resume(Unit)
                 }

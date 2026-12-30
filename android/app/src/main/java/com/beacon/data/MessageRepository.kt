@@ -3,6 +3,7 @@ package com.beacon.data
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import java.io.File
 import java.util.UUID
 
@@ -17,6 +18,10 @@ class MessageRepository(
 
     fun observeForConversation(conversationId: String): Flow<List<Message>> =
         messageDao.observeForConversation(conversationId)
+
+    // D-090: keyed by conversationId, for the chat list's preview line.
+    fun observeLatestByConversation(): Flow<Map<String, Message>> =
+        messageDao.observeLatestPerConversation().map { latest -> latest.associateBy { it.conversationId } }
 
     suspend fun getById(messageId: String): Message? = messageDao.get(messageId)
 
@@ -136,8 +141,27 @@ class MessageRepository(
         )
         if (messageDao.insertIgnoreDuplicate(message) != -1L) {
             conversationDao.touch(conversationId, now)
+            return message
         }
-        return message
+        // D-102: the same photo offered again (the sender resends one that failed). Keep
+        // the row this phone already has, so it stays where it was in the thread and, if
+        // the file did arrive last time, still says so.
+        return messageDao.get(messageId) ?: message
+    }
+
+    // D-102: this conversation's own attachments that failed to send and can still be
+    // offered again, which needs the sender's copy of the file to still be on this phone.
+    suspend fun getFailedOutgoingAttachments(conversationId: String): List<Message> =
+        messageDao.getFailedOutgoingAttachments(conversationId).filter { message ->
+            message.attachmentLocalPath?.let { File(it).isFile } == true
+        }
+
+    // D-102: back to Sending before the offer goes out again, so the bubble shows the
+    // clock instead of Failed while it tries.
+    suspend fun prepareAttachmentResend(message: Message): Message {
+        val updated = message.copy(status = MessageStatus.SENDING)
+        messageDao.update(updated)
+        return updated
     }
 
     suspend fun markAttachmentState(message: Message, state: AttachmentState): Message {
@@ -147,6 +171,12 @@ class MessageRepository(
     }
 
     suspend fun markSent(message: Message): Message {
+        // D-101: a write's completion and the peer's ack are handled in separate
+        // coroutines, and a message can now be resent while its ack is on the way, so the
+        // ack can win. Never turn a Delivered message back into one tick.
+        messageDao.get(message.id)?.let { current ->
+            if (current.status == MessageStatus.DELIVERED) return current
+        }
         val updated = message.copy(status = MessageStatus.SENT)
         messageDao.update(updated)
         return updated
@@ -155,6 +185,10 @@ class MessageRepository(
     suspend fun markDelivered(message: Message): Message {
         val updated = message.copy(status = MessageStatus.DELIVERED, deliveredAt = System.currentTimeMillis())
         messageDao.update(updated)
+        // D-095: an outgoing message can be in the mesh and sent directly at the same time.
+        // Once it's confirmed, this phone stops offering its own copy to others (the
+        // envelope shares the message's id). Copies already handed on expire by D-033.
+        if (message.direction == MessageDirection.OUTGOING) relayEnvelopeRepository.remove(message.id)
         return updated
     }
 
@@ -172,7 +206,10 @@ class MessageRepository(
     suspend fun failInterruptedAttachments(): Int {
         val incoming = messageDao.getIncomingAttachmentsInFlight()
         incoming.forEach { message ->
-            message.attachmentLocalPath?.let { File(it).delete() }
+            message.attachmentLocalPath?.let {
+                File(it).delete()
+                File(partialAttachmentPath(it)).delete()
+            }
             messageDao.update(message.copy(attachmentState = AttachmentState.FAILED))
         }
         val outgoing = messageDao.getOutgoingAttachmentsInFlight()
@@ -183,16 +220,31 @@ class MessageRepository(
     suspend fun getRetryableForConversation(conversationId: String): List<Message> =
         messageDao.getRetryableForConversation(conversationId, System.currentTimeMillis())
 
+    // D-101: every text message to this conversation not yet confirmed (SENDING or SENT,
+    // including ones that went into the mesh), whatever its backoff says. For an open chat
+    // that has just connected to the person: the link is there now, so waiting out a
+    // backoff would only delay them.
+    suspend fun getUndeliveredTextForConversation(conversationId: String): List<Message> =
+        messageDao.getRetryableForConversation(conversationId, Long.MAX_VALUE)
+
     // D-025: the one place a send failure is actually handled now, whether the failing
     // attempt was the user's original send or a later background retry (docs/05 §8).
     // Schedules the next attempt with exponential backoff (D-022), or gives up and calls
     // markFailed once the retry budget (provisional, see docs/05 §1) is exhausted.
+    //
+    // D-095: the first failure also puts the message into the mesh, when the peer's
+    // encryption key is on file. Before this the mesh was only tried once all five
+    // direct retries had failed, and those retries only run when that same peer is seen
+    // again (MessageRetryCoordinator), so someone who had gone away never got it. Direct
+    // retries carry on alongside: whichever path arrives first delivers it, the receiver
+    // ignores the second copy by id (insertIgnoreDuplicate), so only one ack comes back.
     suspend fun scheduleRetry(message: Message): Message {
         val newRetryCount = message.retryCount + 1
         if (newRetryCount > MAX_RETRY_COUNT) {
-            return fallbackToRelayOrFail(message)
+            return enterMesh(message) ?: markFailed(message)
         }
-        val updated = message.copy(
+        val current = if (message.retryCount == 0) enterMesh(message) ?: message else message
+        val updated = current.copy(
             retryCount = newRetryCount,
             nextRetryAt = System.currentTimeMillis() + backoffDelayMillis(newRetryCount)
         )
@@ -200,20 +252,34 @@ class MessageRepository(
         return updated
     }
 
-    // D-035: once direct retry is exhausted, hand off to the mesh instead of giving up
-    // outright, but only if this peer's encryption key is actually on file (they've been
-    // resolved at least once, ever); with nothing to encrypt to, there's nothing relay
-    // can do that direct retry hasn't already tried, so it falls to FAILED exactly as it
-    // did before this milestone.
-    private suspend fun fallbackToRelayOrFail(message: Message): Message {
-        val conversation = conversationDao.get(message.conversationId) ?: return markFailed(message)
-        val recipientEncryptionPublicKey = peerRepository.get(conversation.peerId)?.encryptionPublicKey
-            ?: return markFailed(message)
-        val identity = identityRepository.get() ?: return markFailed(message)
+    // D-095: a message written while the other person isn't connected goes straight into
+    // the mesh (docs/07), carried phone to phone until it reaches them; it still also goes
+    // direct if they come into range, since MessageRetryCoordinator picks up SENT messages
+    // too. FAILED only when there's no encryption key to lock it to.
+    suspend fun sendThroughMesh(conversationId: String, content: String): Message {
+        val message = createOutgoing(conversationId, content)
+        return enterMesh(message) ?: markFailed(message)
+    }
+
+    // True when a message to this conversation's peer could go through the mesh: their
+    // encryption key is on file (met in person, added from a contact card, or learned
+    // from a message they sent through the mesh, D-094/D-096).
+    suspend fun canSendThroughMesh(conversationId: String): Boolean {
+        val conversation = conversationDao.get(conversationId) ?: return false
+        return peerRepository.get(conversation.peerId)?.encryptionPublicKey != null
+    }
+
+    // D-035/D-095: wraps the message in a relay envelope end-to-end encrypted to the
+    // peer's long-term key, stores it for gossip, and marks the message SENT (left this
+    // phone; DELIVERED comes with the ack, D-060). Null, with nothing changed, when the
+    // peer's encryption key isn't on file. The envelope uses the message's own id, so
+    // calling this twice for one message stores it once (D-032's INSERT OR IGNORE).
+    private suspend fun enterMesh(message: Message): Message? {
+        val conversation = conversationDao.get(message.conversationId) ?: return null
+        val recipientEncryptionPublicKey = peerRepository.get(conversation.peerId)?.encryptionPublicKey ?: return null
+        val identity = identityRepository.get() ?: return null
 
         relayEnvelopeRepository.store(buildRelayEnvelope(identity, conversation.peerId, recipientEncryptionPublicKey, message))
-        // SENT, not DELIVERED: this device's job is done, but there is no return path
-        // yet for a delivery acknowledgment to travel back across the mesh (docs/07 §9).
         return markSent(message)
     }
 
@@ -267,3 +333,8 @@ class MessageRepository(
         const val MAX_RETRY_DELAY_MS = 5 * 60_000L
     }
 }
+
+// D-102: where an incoming file is written while it downloads. It's moved to its real path
+// only once it has fully arrived and its hash matched, so a failed second download of a
+// photo this phone already has never destroys the good copy.
+fun partialAttachmentPath(localPath: String): String = "$localPath.part"

@@ -85,6 +85,13 @@ dependencies {
     implementation("net.zetetic:android-database-sqlcipher:4.5.3")
     implementation("androidx.sqlite:sqlite:2.1.0")
 
+    // Milestone 16 (D-097): contact cards as QR codes. zxing core draws the code; the
+    // embedded scanner reads one with the camera, in its own activity, with no Google Play
+    // services and no network. Both are plain Java, so the pinned Kotlin 1.9.24 compiler
+    // is unaffected (D-064). Gradle resolves core to 3.5.3 over the scanner's own 3.4.1.
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // Milestone 11 (D-055): plain JVM unit tests, src/test/, no emulator or device

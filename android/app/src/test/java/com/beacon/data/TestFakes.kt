@@ -32,6 +32,10 @@ class FakeMessageDao : MessageDao {
     override fun observeForConversation(conversationId: String): Flow<List<Message>> =
         MutableStateFlow(stored.filter { it.conversationId == conversationId }.sortedBy { it.createdAt })
 
+    // Insertion order stands in for Room's rowid.
+    override fun observeLatestPerConversation(): Flow<List<Message>> =
+        MutableStateFlow(stored.groupBy { it.conversationId }.values.map { it.last() })
+
     override suspend fun get(messageId: String): Message? = stored.firstOrNull { it.id == messageId }
 
     override suspend fun getExistingIds(ids: List<String>): List<String> =
@@ -76,6 +80,14 @@ class FakeMessageDao : MessageDao {
     ): List<Message> = stored.filter {
         it.direction == outgoing && it.attachmentState != null && (it.status == sending || it.status == sent)
     }
+
+    override suspend fun getFailedOutgoingAttachments(
+        conversationId: String,
+        outgoing: MessageDirection,
+        failed: MessageStatus
+    ): List<Message> = stored.filter {
+        it.conversationId == conversationId && it.direction == outgoing && it.status == failed && it.attachmentState != null
+    }.sortedBy { it.createdAt }
 }
 
 class FakeConversationDao : ConversationDao {
@@ -145,6 +157,10 @@ class FakeRelayEnvelopeDao : RelayEnvelopeDao {
     // written before that landed here and missed it, caught only by the compiler
     // refusing to treat an incomplete interface implementation as abstract.
     override suspend fun count(): Int = stored.size
+
+    override suspend fun deleteById(messageId: String) {
+        stored.removeAll { it.messageId == messageId }
+    }
 
     override suspend fun deleteOlderThan(cutoff: Long) {
         stored.removeAll { it.createdAt < cutoff }

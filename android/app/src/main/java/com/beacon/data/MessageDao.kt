@@ -32,6 +32,14 @@ interface MessageDao {
     @Query("SELECT * FROM message WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     fun observeForConversation(conversationId: String): Flow<List<Message>>
 
+    // D-090: the newest message of every conversation, for the chat list's preview line
+    // (replacing D-028's name-and-time-only rows). Newest by rowid, the order rows were
+    // inserted on this phone, rather than MAX(createdAt): exactly one row per
+    // conversation even when two messages share a millisecond. A query, not a stored
+    // preview column, so no migration.
+    @Query("SELECT * FROM message WHERE rowid IN (SELECT MAX(rowid) FROM message GROUP BY conversationId)")
+    fun observeLatestPerConversation(): Flow<List<Message>>
+
     @Query("SELECT * FROM message WHERE id = :messageId")
     suspend fun get(messageId: String): Message?
 
@@ -59,7 +67,8 @@ interface MessageDao {
     // by nextRetryAt so a peer seen repeatedly doesn't trigger a resend on every sighting.
     // D-086: text messages only. The coordinator resends with sendMessage, which would
     // turn an unfinished attachment into an empty text message, and its ack would then
-    // mark the attachment Delivered. Attachments aren't retried at all (docs/08 §7).
+    // mark the attachment Delivered. Attachments are offered again by an open chat
+    // instead (D-102, getFailedOutgoingAttachments below).
     @Query(
         """
         SELECT * FROM message
@@ -94,5 +103,23 @@ interface MessageDao {
         outgoing: MessageDirection = MessageDirection.OUTGOING,
         sending: MessageStatus = MessageStatus.SENDING,
         sent: MessageStatus = MessageStatus.SENT
+    ): List<Message>
+
+    // D-102: this conversation's own photos and files that failed to send, oldest first,
+    // so an open chat can offer them again while the person is in range.
+    @Query(
+        """
+        SELECT * FROM message
+        WHERE conversationId = :conversationId
+        AND direction = :outgoing
+        AND status = :failed
+        AND attachmentState IS NOT NULL
+        ORDER BY createdAt ASC
+        """
+    )
+    suspend fun getFailedOutgoingAttachments(
+        conversationId: String,
+        outgoing: MessageDirection = MessageDirection.OUTGOING,
+        failed: MessageStatus = MessageStatus.FAILED
     ): List<Message>
 }

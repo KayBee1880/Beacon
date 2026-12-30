@@ -1,0 +1,4 @@
+<resources>
+    <!-- Must match the dark color scheme's surface in ui/BeaconTheme.kt. -->
+    <color name="beacon_dark_surface">#FF17171F</color>
+</resources>

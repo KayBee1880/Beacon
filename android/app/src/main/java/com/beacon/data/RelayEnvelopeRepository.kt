@@ -8,6 +8,9 @@ class RelayEnvelopeRepository(private val relayEnvelopeDao: RelayEnvelopeDao) {
 
     suspend fun count(): Int = relayEnvelopeDao.count()
 
+    // D-095: this phone's own copy of a message that has since been delivered.
+    suspend fun remove(messageId: String) = relayEnvelopeDao.deleteById(messageId)
+
     // D-033: an envelope past either bound is worth dropping outright rather than storing
     // and immediately being ineligible to relay further; both are provisional starting
     // guesses, unvalidated against real mesh traffic (docs/07 §7).

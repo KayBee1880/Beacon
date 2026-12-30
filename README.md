@@ -85,6 +85,7 @@ Principles this build has actually practiced so far, each checkable against the 
 | At-rest database encryption | SQLCipher (`net.zetetic:android-database-sqlcipher`), random passphrase wrapped by a dedicated Android Keystore AES-256-GCM key | Milestone 13, **runs on a physical phone** (Galaxy S22, Android 16, via the instrumented suite and the app itself, 2026-12-18), see [docs/14](docs/14-milestone-13-at-rest-database-encryption.md) |
 | Schema migrations | Real Room `Migration` objects for every version bump (1→2 through 4→5), destructive fallback removed except on downgrade | Milestone 14, code written, builds cleanly, **never yet run against a real prior-version database**, see [docs/15](docs/15-milestone-14-real-room-migrations.md) |
 | Instrumented testing | `androidx.test`/`room-testing`, `androidTest` suite covering `IdentityKeyStore`/`CryptoService`/`DatabaseKeyStore`/`BeaconDatabase` | Milestone 15, **12/12 tests passing on an emulator and on a physical Galaxy S22 (Android 16)**, see [docs/16](docs/16-milestone-15-instrumented-test-infrastructure.md) |
+| Contact cards | Signed `beacon://contact` link carrying public keys only; QR codes drawn with ZXing core, scanned with `zxing-android-embedded` (no Google Play services) | Milestone 16, code written, **not yet built or run**, see [docs/17](docs/17-milestone-16-contact-cards-and-mesh-sending.md) |
 | Build | Gradle (Kotlin DSL), AGP 8.5.0 | Type-checked build scripts, IDE autocomplete on config itself |
 
 ## Roadmap
@@ -107,7 +108,8 @@ Milestones 0 through 11 above are docs/00's original roadmap, in full. Everythin
 - [x] **Milestone 12: Multi-hop delivery acknowledgment** (design + code written, builds cleanly, passes the full unit test suite; a relayed message can now reach a real `DELIVERED` status, not just `SENT`; needs multiple physical devices to verify the actual round trip)
 - [x] **Milestone 13: At-rest database encryption** (design + code written, closes the SQLCipher gap docs/02 named at Milestone 1; builds cleanly via `assembleDebug`; needs a real device to verify the database actually opens and behaves correctly at runtime)
 - [x] **Milestone 14: Real Room migrations** (design + code written, builds cleanly via `assembleDebug`; a real `Migration` for every version bump, 1→2 through 4→5, replacing the destructive fallback used until now; never actually run against a real prior-version database)
-- [x] **Milestone 15: Instrumented test infrastructure** ← current (design + code written; a new `androidTest` suite closing the "real-device-only, deliberately not tested" gap named since Milestone 11; 12/12 tests passing via `connectedAndroidTest` on an emulator and on a physical Galaxy S22, 2026-12-18)
+- [x] **Milestone 15: Instrumented test infrastructure** (design + code written; a new `androidTest` suite closing the "real-device-only, deliberately not tested" gap named since Milestone 11; 12/12 tests passing via `connectedAndroidTest` on an emulator and on a physical Galaxy S22, 2026-12-18)
+- [x] **Milestone 16: Contact cards and sending through the mesh** ← current (design + code written; add someone from a signed QR code or link, and messages to anyone out of range go into the mesh at once; the Beacon ID is now a real fingerprint of the identity key; needs two phones to verify, and a third for a true relay)
 
 Full roadmap with what each milestone delivers: [docs/00-foundations.md](docs/00-foundations.md#7-milestone-roadmap).
 
@@ -191,6 +193,7 @@ Beacon/
 - [docs/14-milestone-13-at-rest-database-encryption.md](docs/14-milestone-13-at-rest-database-encryption.md): closing Milestone 1's own deferred SQLCipher gap, what it protects against versus Android's own file-based encryption, and what it honestly still doesn't
 - [docs/15-milestone-14-real-room-migrations.md](docs/15-milestone-14-real-room-migrations.md): replacing every schema bump's destructive fallback with a real migration, backfilling what can honestly be backfilled and wiping what can't
 - [docs/16-milestone-15-instrumented-test-infrastructure.md](docs/16-milestone-15-instrumented-test-infrastructure.md): closing the "real-device-only, deliberately not tested" gap named since Milestone 11, and why no migration-execution test exists yet either
+- [docs/17-milestone-16-contact-cards-and-mesh-sending.md](docs/17-milestone-16-contact-cards-and-mesh-sending.md): contact cards as signed QR codes and links, a real Beacon ID, and messages that enter the mesh as soon as someone is out of range
 - [docs/architecture/](docs/architecture/): Architecture Decision Records
 
 ## License

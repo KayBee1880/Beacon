@@ -24,6 +24,9 @@ interface RelayEnvelopeDao {
     @Query("SELECT * FROM relay_envelope WHERE messageId IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<RelayEnvelope>
 
+    @Query("DELETE FROM relay_envelope WHERE messageId = :messageId")
+    suspend fun deleteById(messageId: String)
+
     @Query("DELETE FROM relay_envelope WHERE createdAt < :cutoff")
     suspend fun deleteOlderThan(cutoff: Long)
 

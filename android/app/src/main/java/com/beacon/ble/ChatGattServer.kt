@@ -11,7 +11,9 @@ import com.beacon.data.Identity
 import com.beacon.data.MessageRepository
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
+import com.beacon.data.partialAttachmentPath
 import com.beacon.wifidirect.WifiDirectFileTransfer
+import com.beacon.wifidirect.WifiDirectTransferGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
@@ -136,8 +138,9 @@ class ChatGattServer(
 
     // D-043: auto-accept, no user prompt, the same trust posture the app already takes
     // for incoming text messages (never a confirmation dialog). D-078: accepting means
-    // hosting a Wi-Fi Direct group first and answering with its credentials; the only
-    // reason to decline is this device being unable to host one.
+    // hosting a Wi-Fi Direct group first and answering with its credentials. D-103: the
+    // reasons to decline are this device being unable to host one, or already busy with
+    // a Wi-Fi Direct transfer.
     private fun handleAttachmentOffer(device: BluetoothDevice, frame: ChatFrame.EncryptedAttachmentOffer) {
         val session = sessionsByDeviceAddress[device.address] ?: run {
             BeaconLog.w(TAG, "Attachment offer from ${device.address} with no completed handshake, dropping")
@@ -150,39 +153,73 @@ class ChatGattServer(
         }
 
         scope.launch {
-            val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
-            val destinationFile = File(context.filesDir, "attachments/${offer.messageId}")
-            val message = messageRepository.receiveIncomingAttachmentOffer(
-                conversationId = conversation.id,
-                messageId = offer.messageId,
-                fileName = offer.fileName,
-                mimeType = offer.mimeType,
-                sizeBytes = offer.sizeBytes,
-                contentHash = offer.contentHash,
-                localPath = destinationFile.absolutePath
-            )
-
-            val wifiDirectFileTransfer = WifiDirectFileTransfer(context)
-            val group = wifiDirectFileTransfer.hostGroup()
-
-            val response = AttachmentResponse(offer.messageId, group != null, group)
-            val responsePayload = cryptoService.encrypt(session.sessionKey, AttachmentFramePlaintext.encodeResponse(response))
-            sendToDevice(device, ChatFrame.EncryptedAttachmentResponse(responsePayload).encode())
-
-            if (group == null) {
-                messageRepository.markAttachmentState(message, AttachmentState.FAILED)
+            // D-103: one Wi-Fi Direct transfer at a time on this phone. Busy (a photo of
+            // our own going out, or another arriving): say no at once, without adding a
+            // row or touching the group that's up. The sender's open chat offers it again.
+            if (!WifiDirectTransferGate.tryClaim(offer.messageId)) {
+                BeaconLog.w(TAG, "Declining an attachment offer: a Wi-Fi Direct transfer is already under way")
+                val declined = AttachmentResponse(offer.messageId, false, null)
+                val declinedPayload = cryptoService.encrypt(session.sessionKey, AttachmentFramePlaintext.encodeResponse(declined))
+                sendToDevice(device, ChatFrame.EncryptedAttachmentResponse(declinedPayload).encode())
                 return@launch
             }
+            try {
+                receiveAttachment(device, session, offer)
+            } finally {
+                WifiDirectTransferGate.release(offer.messageId)
+            }
+        }
+    }
 
+    // Holds this phone's Wi-Fi Direct slot (D-103) for its whole run; the caller releases it.
+    private suspend fun receiveAttachment(device: BluetoothDevice, session: Session, offer: AttachmentOffer) {
+        val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
+        val destinationFile = File(context.filesDir, "attachments/${offer.messageId}")
+        val message = messageRepository.receiveIncomingAttachmentOffer(
+            conversationId = conversation.id,
+            messageId = offer.messageId,
+            fileName = offer.fileName,
+            mimeType = offer.mimeType,
+            sizeBytes = offer.sizeBytes,
+            contentHash = offer.contentHash,
+            localPath = destinationFile.absolutePath
+        )
+
+        // D-102: the sender offers a photo again when its earlier try failed on its
+        // side, which can happen even after the file got here (its confirmation was
+        // lost). The transfer is accepted again so the sender can finish, but this
+        // phone's copy keeps saying Received whatever the second try does.
+        val alreadyReceived = message.attachmentState == AttachmentState.RECEIVED
+
+        val wifiDirectFileTransfer = WifiDirectFileTransfer(context)
+        val group = wifiDirectFileTransfer.hostGroup()
+
+        val response = AttachmentResponse(offer.messageId, group != null, group)
+        val responsePayload = cryptoService.encrypt(session.sessionKey, AttachmentFramePlaintext.encodeResponse(response))
+        sendToDevice(device, ChatFrame.EncryptedAttachmentResponse(responsePayload).encode())
+
+        if (group == null) {
+            if (!alreadyReceived) messageRepository.markAttachmentState(message, AttachmentState.FAILED)
+            return
+        }
+
+        val transferring = if (alreadyReceived) {
+            message
+        } else {
             messageRepository.markAttachmentState(message, AttachmentState.TRANSFERRING)
-            destinationFile.parentFile?.mkdirs()
-            val received = wifiDirectFileTransfer.receive(
-                sessionKey = session.sessionKey,
-                destinationFile = destinationFile,
-                expectedSizeBytes = offer.sizeBytes,
-                expectedHash = offer.contentHash
-            )
-            messageRepository.markAttachmentState(message, if (received) AttachmentState.RECEIVED else AttachmentState.FAILED)
+        }
+        destinationFile.parentFile?.mkdirs()
+        // D-102: written beside the real path and moved there only once complete.
+        val partialFile = File(partialAttachmentPath(destinationFile.absolutePath))
+        val received = wifiDirectFileTransfer.receive(
+            sessionKey = session.sessionKey,
+            destinationFile = partialFile,
+            expectedSizeBytes = offer.sizeBytes,
+            expectedHash = offer.contentHash
+        ) && moveIntoPlace(partialFile, destinationFile)
+        when {
+            received -> messageRepository.markAttachmentState(transferring, AttachmentState.RECEIVED)
+            !alreadyReceived -> messageRepository.markAttachmentState(transferring, AttachmentState.FAILED)
         }
     }
 
@@ -196,6 +233,21 @@ class ChatGattServer(
 
         scope.launch {
             messageRepository.getById(messageId)?.let { messageRepository.markDelivered(it) }
+        }
+    }
+
+    // D-102: the finished download takes the real path, replacing any earlier copy. Both
+    // are in the same folder, so this is a rename; the copy is only a fallback.
+    private fun moveIntoPlace(partialFile: File, destinationFile: File): Boolean {
+        if (partialFile.renameTo(destinationFile)) return true
+        return try {
+            partialFile.copyTo(destinationFile, overwrite = true)
+            partialFile.delete()
+            true
+        } catch (e: Exception) {
+            BeaconLog.w(TAG, "Couldn't move a received attachment into place", e)
+            partialFile.delete()
+            false
         }
     }
 

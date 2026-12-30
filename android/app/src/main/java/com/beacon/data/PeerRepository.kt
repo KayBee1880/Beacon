@@ -13,14 +13,43 @@ class PeerRepository(private val peerDao: PeerDao) {
     // A relay-delivered message (docs/07 §6) can come from someone this device has never
     // directly discovered; without a Peer row at all, creating a Conversation for them
     // would violate its foreign key to Peer. firstSeenAt/lastSeenAt of 0 deliberately
-    // never satisfies PeerDiscoveryScreen's nearby grace-period check (docs/03 §6): being
-    // known through the mesh must never make someone show up as physically nearby. If
-    // this peer is already on file (met directly, or via an earlier relay), this is a
-    // no-op, recordSeen's own save is what keeps a genuinely live row current.
-    suspend fun recordKnownFromRelay(peerId: String, displayName: String) {
-        if (peerDao.get(peerId) != null) return
-        // insert's IGNORE also covers a direct resolve saving this peer in between.
-        peerDao.insert(Peer(id = peerId, displayName = displayName, firstSeenAt = 0L, lastSeenAt = 0L))
+    // never satisfies the nearby grace-period check (docs/03 §6): being known through the
+    // mesh must never make someone show up as physically nearby.
+    //
+    // D-096: encryptionPublicKey is the origin's key carried in the envelope (D-059),
+    // already verified against peerId by the caller. Before this it was dropped, so
+    // someone known only through the mesh could never be written back to until met in
+    // person. A peer already on file keeps everything it has, and only gains a key it was
+    // missing; recordSeen's own save is what keeps a genuinely live row current.
+    suspend fun recordKnownFromRelay(peerId: String, displayName: String, encryptionPublicKey: String? = null) {
+        recordKnownWithoutMeeting(peerId, displayName, encryptionPublicKey)
+    }
+
+    // D-094: a contact added from a card (QR code or link), already signature-checked by
+    // ContactCardCodec. Same row shape as a relay-known peer: known, never met, so it
+    // reads as MESH_ONLY until the two phones actually meet over Bluetooth.
+    suspend fun recordFromContactCard(peerId: String, displayName: String, encryptionPublicKey: String) {
+        recordKnownWithoutMeeting(peerId, displayName, encryptionPublicKey)
+    }
+
+    private suspend fun recordKnownWithoutMeeting(peerId: String, displayName: String, encryptionPublicKey: String?) {
+        val existing = peerDao.get(peerId)
+        if (existing == null) {
+            // insert's IGNORE also covers a direct resolve saving this peer in between.
+            peerDao.insert(
+                Peer(
+                    id = peerId,
+                    displayName = displayName,
+                    firstSeenAt = 0L,
+                    lastSeenAt = 0L,
+                    encryptionPublicKey = encryptionPublicKey
+                )
+            )
+            return
+        }
+        if (existing.encryptionPublicKey == null && encryptionPublicKey != null) {
+            peerDao.update(existing.copy(encryptionPublicKey = encryptionPublicKey))
+        }
     }
 
     // D-075: a still-in-range peer seen again by advertisement only, with no new resolve:

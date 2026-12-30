@@ -44,10 +44,15 @@ class BeaconApplication : Application() {
     lateinit var peerDiscovery: PeerDiscovery
         private set
 
+    // D-093: the You tab's theme choice.
+    lateinit var themeSettings: ThemeSettings
+        private set
+
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onCreate() {
         super.onCreate()
+        themeSettings = ThemeSettings(this)
         database = BeaconDatabase.build(this)
         identityRepository = IdentityRepository(database.identityDao())
         peerRepository = PeerRepository(database.peerDao())

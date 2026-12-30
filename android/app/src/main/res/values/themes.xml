@@ -1,3 +1,11 @@
 <resources>
-    <style name="Theme.Beacon" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- D-088: white system bars with dark icons, so the status bar blends into each
+         screen's white top instead of showing the platform theme's colored bar. The
+         navigation bar's dark icons need API 27, see values-v27. -->
+    <style name="Theme.Beacon" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">@android:color/white</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+    </style>
 </resources>

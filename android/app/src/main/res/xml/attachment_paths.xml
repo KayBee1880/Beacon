@@ -5,4 +5,6 @@
     <files-path name="attachments" path="attachments/" />
     <!-- D-084: the named temporary copy a tapped attachment is actually opened from. -->
     <cache-path name="opened" path="opened_attachments/" />
+    <!-- D-098: the QR picture Share link sends with your contact link. Public keys only. -->
+    <cache-path name="shared_contact" path="shared_contact/" />
 </paths>
