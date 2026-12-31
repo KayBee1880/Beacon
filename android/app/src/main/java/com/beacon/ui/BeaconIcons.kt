@@ -52,6 +52,10 @@ object BeaconIcons {
     val Pulse by lazy { stroke("Pulse", "M3 12h4l3-8 4 16 3-8h4") }
     val Retry by lazy { stroke("Retry", "M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5") }
     val Chevron by lazy { stroke("Chevron", "M9 6l6 6-6 6") }
+    // D-114: closes the Mesh map's person card.
+    val Close by lazy { stroke("Close", "M6 6l12 12M18 6L6 18") }
+    // D-114: the Mesh map's "back to you" button.
+    val Locate by lazy { stroke("Locate", "M8 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0z", "M12 2v4M12 18v4M2 12h4M18 12h4") }
     val Broadcast by lazy {
         stroke(
             "Broadcast",

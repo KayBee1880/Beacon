@@ -19,7 +19,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -147,10 +149,23 @@ fun ChatScreen(
     relayEnvelopeRepository: RelayEnvelopeRepository,
     activeChatConnections: ActiveChatConnections,
     messageNotifier: MessageNotifier,
+    gallerySaver: GallerySaver,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // D-113: a long press on a photo or video bubble. Says how it went, since nothing in
+    // the chat itself changes.
+    val saveToGallery: (Message) -> Unit = { message ->
+        scope.launch {
+            val result = when {
+                !GallerySaver.isSupported -> R.string.gallery_needs_android_10
+                gallerySaver.save(message) -> R.string.gallery_saved
+                else -> R.string.gallery_save_failed
+            }
+            Toast.makeText(context, result, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     var conversationId by remember(peer.id) { mutableStateOf<String?>(null) }
     var connectionState by remember(peer.id) { mutableStateOf(ChatConnectionState.CONNECTING) }
@@ -396,7 +411,7 @@ fun ChatScreen(
             items(chatItems, key = { it.key }) { item ->
                 when (item) {
                     is ChatItem.Day -> DayChip(item.date)
-                    is ChatItem.Bubble -> MessageRow(item.message, item.startsRun)
+                    is ChatItem.Bubble -> MessageRow(item.message, item.startsRun, saveToGallery)
                 }
             }
         }
@@ -747,7 +762,7 @@ private fun bubbleColors(message: Message): BubbleColors {
 }
 
 @Composable
-private fun MessageRow(message: Message, startsRun: Boolean) {
+private fun MessageRow(message: Message, startsRun: Boolean, onSaveToGallery: (Message) -> Unit) {
     val isOutgoing = message.direction == MessageDirection.OUTGOING
     val maxBubbleWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
     Row(
@@ -758,7 +773,7 @@ private fun MessageRow(message: Message, startsRun: Boolean) {
         // outgoing/incoming alignment, only the bubble's content branches, a chat with
         // attachments still reads as one continuous thread, not a separate screen.
         if (message.attachmentState != null) {
-            AttachmentBubble(message, maxBubbleWidth)
+            AttachmentBubble(message, maxBubbleWidth, onSaveToGallery)
         } else {
             TextBubble(message, maxBubbleWidth)
         }
@@ -875,10 +890,13 @@ internal fun MessageStatusIcon(status: MessageStatus, tint: Color) {
 
 // D-092: a photo shows a preview of itself in the bubble once its bytes are on this phone
 // (your own copy, or a finished, hash-checked download); anything else shows a file tile.
-// Tapping either opens it in another app (D-083/D-084).
+// Tapping either opens it in another app (D-083/D-084). D-113: a long press on a photo or
+// video saves it to the gallery's Beacon album.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AttachmentBubble(message: Message, maxWidth: Dp) {
+private fun AttachmentBubble(message: Message, maxWidth: Dp, onSaveToGallery: (Message) -> Unit) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val isOutgoing = message.direction == MessageDirection.OUTGOING
     val colors = bubbleColors(message)
@@ -896,6 +914,8 @@ private fun AttachmentBubble(message: Message, maxWidth: Dp) {
         }
     }
     val tapToOpen = stringResource(R.string.attachment_tap_to_open)
+    val saveLabel = stringResource(R.string.attachment_save_to_gallery)
+    val savable = openable && GallerySaver.isGalleryMedia(message.attachmentMimeType)
     val sizeText = message.attachmentSizeBytes?.let { Formatter.formatShortFileSize(context, it) }
     // D-083: a sender's own copy is always LOCAL, so its attachment state says nothing
     // about the transfer; the bubble's tick does. An incoming one says where it stands.
@@ -911,9 +931,21 @@ private fun AttachmentBubble(message: Message, maxWidth: Dp) {
             .width(minOf(maxWidth, ATTACHMENT_BUBBLE_WIDTH))
             .clip(if (isOutgoing) OutgoingBubbleShape else IncomingBubbleShape)
             .background(colors.background)
-            .clickable(enabled = openable, onClickLabel = tapToOpen, role = Role.Button) {
-                scope.launch { openAttachment(context, message) }
-            }
+            .combinedClickable(
+                enabled = openable,
+                onClickLabel = tapToOpen,
+                role = Role.Button,
+                onLongClickLabel = if (savable) saveLabel else null,
+                onLongClick = if (savable) {
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onSaveToGallery(message)
+                    }
+                } else {
+                    null
+                },
+                onClick = { scope.launch { openAttachment(context, message) } }
+            )
             .padding(5.dp)
     ) {
         if (isImage) {

@@ -54,6 +54,8 @@ fun ProfileScreen(
     onThemeChoice: (ThemeChoice) -> Unit,
     backgroundListening: Boolean,
     onBackgroundListening: (Boolean) -> Unit,
+    saveToGallery: Boolean,
+    onSaveToGallery: (Boolean) -> Unit,
     onShareContact: () -> Unit,
     onDiagnostics: () -> Unit
 ) {
@@ -102,13 +104,35 @@ fun ProfileScreen(
         }
 
         Text(
-            stringResource(R.string.profile_background_title),
+            stringResource(R.string.profile_settings_title),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 8.dp)
         )
         BeaconCard(modifier = Modifier.padding(horizontal = 16.dp)) {
-            BackgroundListeningRow(backgroundListening, onBackgroundListening)
+            SwitchRow(
+                icon = BeaconIcons.Broadcast,
+                title = stringResource(R.string.profile_background_switch_title),
+                body = stringResource(if (backgroundListening) R.string.profile_background_on_body else R.string.profile_background_off_body),
+                checked = backgroundListening,
+                onCheckedChange = onBackgroundListening
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 70.dp))
+            // D-113: Android 10 and later; before that saving would need the storage permission.
+            SwitchRow(
+                icon = BeaconIcons.Image,
+                title = stringResource(R.string.profile_gallery_switch_title),
+                body = stringResource(
+                    when {
+                        !GallerySaver.isSupported -> R.string.profile_gallery_unsupported_body
+                        saveToGallery -> R.string.profile_gallery_on_body
+                        else -> R.string.profile_gallery_off_body
+                    }
+                ),
+                checked = saveToGallery && GallerySaver.isSupported,
+                onCheckedChange = onSaveToGallery,
+                enabled = GallerySaver.isSupported
+            )
         }
 
         Text(
@@ -178,14 +202,21 @@ private fun ThemePicker(choice: ThemeChoice, onChoice: (ThemeChoice) -> Unit) {
     }
 }
 
-// D-112: whether BeaconService keeps listening with Beacon closed. The whole row toggles,
-// announced as a switch; the text under it says what the current choice means.
+// D-112, D-113: a setting that's on or off. The whole row toggles, announced as a
+// switch; the text under it says what the current choice means.
 @Composable
-private fun BackgroundListeningRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(
+    icon: ImageVector,
+    title: String,
+    body: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(value = enabled, role = Role.Switch, onValueChange = onChange)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -193,21 +224,21 @@ private fun BackgroundListeningRow(enabled: Boolean, onChange: (Boolean) -> Unit
             Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center
         ) {
-            Icon(BeaconIcons.Broadcast, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
         }
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(stringResource(R.string.profile_background_switch_title), style = MaterialTheme.typography.titleSmall)
+            Text(title, style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(2.dp))
             Text(
-                stringResource(if (enabled) R.string.profile_background_on_body else R.string.profile_background_off_body),
+                body,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         Spacer(Modifier.width(12.dp))
         // Null: the row handles the tap, so the switch and the row don't both toggle.
-        Switch(checked = enabled, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 

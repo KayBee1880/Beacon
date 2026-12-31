@@ -21,14 +21,14 @@ Sending over Bluetooth means a voice note goes whenever a text would. Wi-Fi Dire
 - **Receiving:** the bubble appears as soon as the first piece arrives, with "Receiving…", and becomes playable when the last piece is in and checked.
 - **Out of range:** a note can be recorded with nobody connected. It waits on the clock and goes as soon as the chat connects, the same way a photo picked with no connection does (D-110). It doesn't go through the mesh (section 6).
 
-## 3. Recording format (proposed D-113)
+## 3. Recording format (proposed D-115)
 
 - **Android 10 and later** (both test phones): `MediaRecorder` with `OutputFormat.OGG` and `AudioEncoder.OPUS`, 16 kHz, mono, 16 kbit/s. Opus is built for speech at low rates.
 - **Android 8 and 9** (minSdk 26): `OutputFormat.MPEG_4` with `AudioEncoder.AAC`, 16 kHz, mono, 24 kbit/s. Somewhat larger, still small.
 - **Playback** uses `MediaPlayer`, which plays both formats on every supported version, so a note recorded on any phone plays on any other.
 - The length shown in the bubble is read from the file with `MediaMetadataRetriever` when the bubble is first drawn, and kept in memory. Nothing new is stored in the database.
 
-## 4. Sending in pieces (proposed D-114)
+## 4. Sending in pieces (proposed D-116)
 
 A voice note is a `Message` like a photo: the existing attachment columns hold its file name, type (`audio/ogg` or `audio/mp4`), size, SHA-256 hash and local path. A type starting with `audio/` is what makes it a voice note. **No database migration is needed**, which matters because the existing migrations have still never run on a real upgrade.
 
@@ -87,9 +87,9 @@ The audio is encrypted on the wire like everything else, and checked by hash on 
 
 ## 8. Decisions to record
 
-- **D-113:** recording format (Opus on Android 10 and later, AAC before), 60 second limit, nothing new in the database.
-- **D-114:** voice notes go over the Bluetooth chat link in 16 KB parts, not over Wi-Fi Direct, with the receiver checking the hash before it acks.
-- **D-115:** voice notes stay out of the mesh for now.
+- **D-115:** recording format (Opus on Android 10 and later, AAC before), 60 second limit, nothing new in the database.
+- **D-116:** voice notes go over the Bluetooth chat link in 16 KB parts, not over Wi-Fi Direct, with the receiver checking the hash before it acks.
+- **D-117:** voice notes stay out of the mesh for now.
 
 ## 9. Questions before starting
 

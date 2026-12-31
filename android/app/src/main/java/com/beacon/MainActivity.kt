@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val themeChoice by app.themeSettings.choice.collectAsState()
             val backgroundListening by app.backgroundListeningSettings.enabled.collectAsState()
+            val saveToGallery by app.gallerySettings.enabled.collectAsState()
             val contactLink by incomingContactLink.collectAsState()
             val openPeerId by incomingOpenPeerId.collectAsState()
             BeaconTheme(choice = themeChoice) {
@@ -107,8 +108,11 @@ class MainActivity : ComponentActivity() {
                         peerDiscovery = app.peerDiscovery,
                         discoveryKeeper = app.discoveryKeeper,
                         messageNotifier = app.messageNotifier,
+                        gallerySaver = app.gallerySaver,
                         themeChoice = themeChoice,
                         onThemeChoice = app.themeSettings::set,
+                        saveToGallery = saveToGallery,
+                        onSaveToGallery = app.gallerySettings::set,
                         backgroundListening = backgroundListening,
                         onBackgroundListening = { on ->
                             app.backgroundListeningSettings.set(on)
@@ -160,9 +164,12 @@ private fun BeaconApp(
     activeChatConnections: ActiveChatConnections,
     peerDiscovery: PeerDiscovery,
     messageNotifier: MessageNotifier,
+    gallerySaver: GallerySaver,
     discoveryKeeper: DiscoveryKeeper,
     themeChoice: ThemeChoice,
     onThemeChoice: (ThemeChoice) -> Unit,
+    saveToGallery: Boolean,
+    onSaveToGallery: (Boolean) -> Unit,
     backgroundListening: Boolean,
     onBackgroundListening: (Boolean) -> Unit,
     incomingContactLink: String?,
@@ -309,6 +316,7 @@ private fun BeaconApp(
             relayEnvelopeRepository = relayEnvelopeRepository,
             activeChatConnections = activeChatConnections,
             messageNotifier = messageNotifier,
+            gallerySaver = gallerySaver,
             onBack = { selectedPeer = null }
         )
         return
@@ -349,6 +357,7 @@ private fun BeaconApp(
                     onAddContact = { showAddContact = true }
                 )
                 TopLevelTab.MESH -> MeshScreen(
+                    identity = currentIdentity,
                     peerRepository = peerRepository,
                     peerDiscovery = peerDiscovery,
                     onPeerSelected = { selectedPeer = it }
@@ -359,6 +368,8 @@ private fun BeaconApp(
                     onThemeChoice = onThemeChoice,
                     backgroundListening = backgroundListening,
                     onBackgroundListening = onBackgroundListening,
+                    saveToGallery = saveToGallery,
+                    onSaveToGallery = onSaveToGallery,
                     onShareContact = { showShareContact = true },
                     onDiagnostics = { showDiagnostics = true }
                 )

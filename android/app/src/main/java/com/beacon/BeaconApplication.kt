@@ -56,6 +56,13 @@ class BeaconApplication : Application() {
     lateinit var backgroundListeningSettings: BackgroundListeningSettings
         private set
 
+    // D-113: copies received photos and videos into the gallery's Beacon album.
+    lateinit var gallerySettings: GallerySettings
+        private set
+
+    lateinit var gallerySaver: GallerySaver
+        private set
+
     // D-111: notifications for new messages, for as long as the process runs.
     lateinit var messageNotifier: MessageNotifier
         private set
@@ -66,6 +73,7 @@ class BeaconApplication : Application() {
         super.onCreate()
         themeSettings = ThemeSettings(this)
         backgroundListeningSettings = BackgroundListeningSettings(this)
+        gallerySettings = GallerySettings(this)
         database = BeaconDatabase.build(this)
         identityRepository = IdentityRepository(database.identityDao())
         peerRepository = PeerRepository(database.peerDao())
@@ -100,5 +108,7 @@ class BeaconApplication : Application() {
         )
         messageNotifier = MessageNotifier(this, messageRepository, conversationRepository, peerRepository, applicationScope)
         messageNotifier.start()
+        gallerySaver = GallerySaver(this, messageRepository, gallerySettings, applicationScope)
+        gallerySaver.start()
     }
 }

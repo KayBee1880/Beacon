@@ -25,6 +25,11 @@ class MessageRepository(
     private val _incoming = MutableSharedFlow<Message>(extraBufferCapacity = 64)
     val incoming: SharedFlow<Message> = _incoming
 
+    // D-113: each incoming attachment whose bytes have just arrived and checked out,
+    // for GallerySaver. Same buffering as incoming.
+    private val _attachmentsReceived = MutableSharedFlow<Message>(extraBufferCapacity = 64)
+    val attachmentsReceived: SharedFlow<Message> = _attachmentsReceived
+
     // D-111: unread incoming messages per conversation id; conversations with none are absent.
     fun observeUnreadCounts(): Flow<Map<String, Int>> =
         messageDao.observeUnreadCounts().map { counts -> counts.associate { it.conversationId to it.count } }
@@ -185,6 +190,14 @@ class MessageRepository(
     suspend fun markAttachmentState(message: Message, state: AttachmentState): Message {
         val updated = message.copy(attachmentState = state)
         messageDao.update(updated)
+        // D-113: a photo or file that has just finished arriving, once. A second offer of
+        // one already received (D-102) passes a message already RECEIVED, so it's skipped.
+        if (state == AttachmentState.RECEIVED &&
+            message.attachmentState != AttachmentState.RECEIVED &&
+            message.direction == MessageDirection.INCOMING
+        ) {
+            _attachmentsReceived.tryEmit(updated)
+        }
         return updated
     }
 

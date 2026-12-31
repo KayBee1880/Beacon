@@ -95,4 +95,54 @@ class UnreadAndIncomingTest {
 
         assertEquals(5_000L, fixture.conversationDao.stored.first { it.id == "chat-1" }.lastReadAt)
     }
+
+    @Test
+    fun `a received photo is announced for the gallery once, when its bytes arrive`() = runTest {
+        val fixture = Fixture()
+        val received = mutableListOf<Message>()
+        val collecting = launch(UnconfinedTestDispatcher(testScheduler)) { fixture.repository.attachmentsReceived.toList(received) }
+
+        val offered = fixture.repository.receiveIncomingAttachmentOffer(
+            conversationId = "chat-1",
+            messageId = "photo-1",
+            fileName = "photo.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 10L,
+            contentHash = ByteArray(32),
+            localPath = "/attachments/photo-1"
+        )
+        val transferring = fixture.repository.markAttachmentState(offered, AttachmentState.TRANSFERRING)
+        assertEquals(emptyList<Message>(), received)
+
+        val done = fixture.repository.markAttachmentState(transferring, AttachmentState.RECEIVED)
+        // D-102: the sender offers it again and it's received again; not saved twice.
+        fixture.repository.markAttachmentState(done, AttachmentState.RECEIVED)
+
+        assertEquals(listOf("photo-1"), received.map { it.id })
+        assertEquals(AttachmentState.RECEIVED, received.single().attachmentState)
+        collecting.cancel()
+    }
+
+    @Test
+    fun `a failed transfer and your own photos are never announced for the gallery`() = runTest {
+        val fixture = Fixture()
+        val received = mutableListOf<Message>()
+        val collecting = launch(UnconfinedTestDispatcher(testScheduler)) { fixture.repository.attachmentsReceived.toList(received) }
+
+        val offered = fixture.repository.receiveIncomingAttachmentOffer(
+            conversationId = "chat-1",
+            messageId = "photo-2",
+            fileName = "photo.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 10L,
+            contentHash = ByteArray(32),
+            localPath = "/attachments/photo-2"
+        )
+        fixture.repository.markAttachmentState(offered, AttachmentState.FAILED)
+        val mine = fixture.repository.createOutgoing("chat-1", "").copy(attachmentState = AttachmentState.LOCAL)
+        fixture.repository.markAttachmentState(mine, AttachmentState.RECEIVED)
+
+        assertEquals(emptyList<Message>(), received)
+        collecting.cancel()
+    }
 }

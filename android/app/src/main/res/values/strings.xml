@@ -74,7 +74,6 @@
     <string name="attachment_missing">This file is no longer on this phone</string>
 
     <string name="mesh_title">Mesh</string>
-    <string name="mesh_subtitle">Everyone your phone can reach, directly or through other phones</string>
     <string name="mesh_empty_title">No one yet</string>
     <string name="mesh_empty_body">People show up here once your phone meets them nearby or hears of them through the mesh.</string>
     <string name="mesh_you_label">You</string>
@@ -84,9 +83,17 @@
     <string name="mesh_row_in_range">In range</string>
     <string name="mesh_row_last_seen">Last nearby %1$s</string>
     <string name="mesh_row_via_mesh">Reachable through other phones</string>
-    <string name="mesh_legend_strong">Strong</string>
-    <string name="mesh_legend_medium">Medium</string>
-    <string name="mesh_legend_weak">Weak</string>
+    <!-- D-114: the map look. -->
+    <string name="mesh_count_in_range">%1$d in range</string>
+    <string name="mesh_count_recent">%1$d recent</string>
+    <string name="mesh_count_via_mesh">%1$d via mesh</string>
+    <string name="mesh_tray_title">People</string>
+    <string name="mesh_tray_caption">Closer to you means a stronger connection, not where they are. Tap someone to chat.</string>
+    <string name="mesh_recenter">Back to you</string>
+    <string name="mesh_card_in_range_signal">In range · %1$s</string>
+    <string name="mesh_card_id">Beacon ID %1$s</string>
+    <string name="mesh_card_message">Message</string>
+    <string name="mesh_card_close">Close</string>
 
     <string name="profile_title">You</string>
     <string name="profile_id_label">Your Beacon ID</string>
@@ -98,10 +105,19 @@
     <string name="profile_how_mesh_title">Carried by the mesh</string>
     <string name="profile_how_mesh_body">When someone is out of range, other Beacon phones pass your message along, still encrypted.</string>
     <!-- D-112: the switch for BeaconService. -->
-    <string name="profile_background_title">Background</string>
+    <string name="profile_settings_title">Settings</string>
     <string name="profile_background_switch_title">Receive with Beacon closed</string>
     <string name="profile_background_on_body">Messages reach you and pass through to others nearby even when Beacon is closed. Uses some battery and shows a quiet notification.</string>
     <string name="profile_background_off_body">Beacon listens only while it\'s open. Messages to you wait on the sender\'s phone until you open Beacon.</string>
+    <!-- D-113: saving photos and videos to the gallery. -->
+    <string name="profile_gallery_switch_title">Save photos and videos to the gallery</string>
+    <string name="profile_gallery_on_body">Ones you receive also go to a Beacon album in your gallery. Copies there aren\'t protected by Beacon: other apps with gallery access, and photo backups, can see them.</string>
+    <string name="profile_gallery_off_body">Photos and videos stay inside Beacon. Long press one in a chat to save it to the gallery.</string>
+    <string name="profile_gallery_unsupported_body">Needs Android 10 or later.</string>
+    <string name="attachment_save_to_gallery">Save to gallery</string>
+    <string name="gallery_saved">Saved to the Beacon album</string>
+    <string name="gallery_save_failed">Couldn\'t save this to the gallery</string>
+    <string name="gallery_needs_android_10">Saving to the gallery needs Android 10 or later</string>
     <string name="profile_appearance_title">Appearance</string>
     <string name="profile_theme_system">System</string>
     <string name="profile_theme_light">Light</string>
