@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -50,6 +52,8 @@ fun ProfileScreen(
     identity: Identity,
     themeChoice: ThemeChoice,
     onThemeChoice: (ThemeChoice) -> Unit,
+    backgroundListening: Boolean,
+    onBackgroundListening: (Boolean) -> Unit,
     onShareContact: () -> Unit,
     onDiagnostics: () -> Unit
 ) {
@@ -95,6 +99,16 @@ fun ProfileScreen(
             HowItWorksRow(BeaconIcons.Lock, R.string.profile_how_encrypted_title, R.string.profile_how_encrypted_body)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 70.dp))
             HowItWorksRow(BeaconIcons.Mesh, R.string.profile_how_mesh_title, R.string.profile_how_mesh_body)
+        }
+
+        Text(
+            stringResource(R.string.profile_background_title),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 8.dp)
+        )
+        BeaconCard(modifier = Modifier.padding(horizontal = 16.dp)) {
+            BackgroundListeningRow(backgroundListening, onBackgroundListening)
         }
 
         Text(
@@ -161,6 +175,39 @@ private fun ThemePicker(choice: ThemeChoice, onChoice: (ThemeChoice) -> Unit) {
                 )
             }
         }
+    }
+}
+
+// D-112: whether BeaconService keeps listening with Beacon closed. The whole row toggles,
+// announced as a switch; the text under it says what the current choice means.
+@Composable
+private fun BackgroundListeningRow(enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = enabled, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(BeaconIcons.Broadcast, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(stringResource(R.string.profile_background_switch_title), style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                stringResource(if (enabled) R.string.profile_background_on_body else R.string.profile_background_off_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        // Null: the row handles the tap, so the switch and the row don't both toggle.
+        Switch(checked = enabled, onCheckedChange = null)
     }
 }
 

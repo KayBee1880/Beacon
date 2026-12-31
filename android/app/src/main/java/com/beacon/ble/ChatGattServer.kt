@@ -53,8 +53,17 @@ class ChatGattServer(
     // session key lives only as long as the connection does; nothing here is persisted.
     private val sessionsByDeviceAddress = ConcurrentHashMap<String, Session>()
 
-    fun onWrite(device: BluetoothDevice, value: ByteArray) {
-        when (val frame = ChatFrame.decode(value)) {
+    // D-106: false when the frame needs a session this server doesn't have (it restarted
+    // while the other phone's link stayed up). BlePeripheralRole then answers the write
+    // with SESSION_UNKNOWN_STATUS, so the sender reconnects instead of writing into a
+    // session that's gone, each write looking sent and never answered.
+    fun onWrite(device: BluetoothDevice, value: ByteArray): Boolean {
+        val frame = ChatFrame.decode(value)
+        if (frame != null && frame !is ChatFrame.Handshake && !sessionsByDeviceAddress.containsKey(device.address)) {
+            BeaconLog.w(TAG, "Frame from ${device.address} with no completed handshake; asking it to reconnect")
+            return false
+        }
+        when (frame) {
             is ChatFrame.Handshake -> handleHandshake(device, frame)
             is ChatFrame.EncryptedMessage -> handleMessage(device, frame)
             is ChatFrame.EncryptedAck -> handleAck(device, frame)
@@ -68,6 +77,7 @@ class ChatGattServer(
             is ChatFrame.EncryptedAttachmentResponse -> BeaconLog.w(TAG, "Unexpected attachment response on an incoming connection")
             null -> BeaconLog.w(TAG, "Unrecognized or malformed frame from ${device.address}")
         }
+        return true
     }
 
     fun onDeviceDisconnected(device: BluetoothDevice) {

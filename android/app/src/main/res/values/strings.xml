@@ -97,6 +97,11 @@
     <string name="profile_how_encrypted_body">Only you and the person you\'re talking to can read your messages.</string>
     <string name="profile_how_mesh_title">Carried by the mesh</string>
     <string name="profile_how_mesh_body">When someone is out of range, other Beacon phones pass your message along, still encrypted.</string>
+    <!-- D-112: the switch for BeaconService. -->
+    <string name="profile_background_title">Background</string>
+    <string name="profile_background_switch_title">Receive with Beacon closed</string>
+    <string name="profile_background_on_body">Messages reach you and pass through to others nearby even when Beacon is closed. Uses some battery and shows a quiet notification.</string>
+    <string name="profile_background_off_body">Beacon listens only while it\'s open. Messages to you wait on the sender\'s phone until you open Beacon.</string>
     <string name="profile_appearance_title">Appearance</string>
     <string name="profile_theme_system">System</string>
     <string name="profile_theme_light">Light</string>
@@ -148,6 +153,29 @@
     <string name="add_check_button">Check link</string>
     <string name="add_confirm_title">Add %1$s?</string>
     <string name="add_confirm_title_known">%1$s is already in your contacts</string>
+    <string name="add_confirm_id_label">Beacon ID</string>
+    <!-- D-111: notifications and unread counts. -->
+    <string name="notification_channel_messages">Messages</string>
+    <string name="notification_channel_messages_description">New messages and photos from your contacts</string>
+    <string name="notification_photo">Photo</string>
+    <!-- D-112: BeaconService's notification, shown while it keeps listening. -->
+    <string name="background_channel_name">Listening in the background</string>
+    <string name="background_channel_description">Shown while Beacon keeps Bluetooth on so messages reach you with the app closed. You can hide this one; message notifications stay.</string>
+    <string name="background_notification_title">Beacon is listening</string>
+    <string name="background_notification_text">Messages reach you and pass through to others nearby, even with Beacon closed.</string>
+    <string name="notification_file">File</string>
+    <plurals name="notification_unread">
+        <item quantity="one">%d new message</item>
+        <item quantity="other">%d new messages</item>
+    </plurals>
+    <plurals name="notification_public_text">
+        <item quantity="one">%d new message</item>
+        <item quantity="other">%d new messages</item>
+    </plurals>
+    <plurals name="chats_unread_description">
+        <item quantity="one">%d unread message</item>
+        <item quantity="other">%d unread messages</item>
+    </plurals>
     <string name="add_confirm_body">Check this ID with them if you can. It\'s the same one their You tab shows, and nobody else can make a card with it.</string>
     <string name="add_confirm_button">Add and message</string>
     <string name="add_open_chat_button">Open chat</string>

@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.Flow
 // directly from the query's own column names, `count` has to match the SQL alias exactly.
 data class MessageStatusCount(val status: MessageStatus, val count: Int)
 
+// D-111: one row per conversation with unread messages; mapped from the query's aliases.
+data class UnreadCount(val conversationId: String, val count: Int)
+
 @Dao
 interface MessageDao {
 
@@ -29,6 +32,27 @@ interface MessageDao {
     @Update
     suspend fun update(message: Message)
 
+    // D-107: an outgoing message's status changes as single statements, each checking
+    // the row as it is now. Writing back a whole copy read earlier let a write's
+    // completion, handled a moment after the peer's ack, turn Delivered back into Sent.
+    @Query("UPDATE message SET status = :status WHERE id = :messageId AND status != :delivered")
+    suspend fun setStatusUnlessDelivered(
+        messageId: String,
+        status: MessageStatus,
+        delivered: MessageStatus = MessageStatus.DELIVERED
+    )
+
+    @Query("UPDATE message SET status = :delivered, deliveredAt = :deliveredAt WHERE id = :messageId")
+    suspend fun setDelivered(
+        messageId: String,
+        deliveredAt: Long,
+        delivered: MessageStatus = MessageStatus.DELIVERED
+    )
+
+    // D-107: the retry schedule alone, leaving status as it is now.
+    @Query("UPDATE message SET retryCount = :retryCount, nextRetryAt = :nextRetryAt WHERE id = :messageId")
+    suspend fun setRetrySchedule(messageId: String, retryCount: Int, nextRetryAt: Long)
+
     @Query("SELECT * FROM message WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     fun observeForConversation(conversationId: String): Flow<List<Message>>
 
@@ -42,6 +66,28 @@ interface MessageDao {
 
     @Query("SELECT * FROM message WHERE id = :messageId")
     suspend fun get(messageId: String): Message?
+
+    // D-111: incoming messages that arrived after their conversation was last on screen,
+    // per conversation. A Flow over both tables, so it updates when a message arrives and
+    // when a chat is opened.
+    @Query(
+        """
+        SELECT message.conversationId AS conversationId, COUNT(*) AS count
+        FROM message JOIN conversation ON conversation.id = message.conversationId
+        WHERE message.direction = :incoming AND message.createdAt > conversation.lastReadAt
+        GROUP BY message.conversationId
+        """
+    )
+    fun observeUnreadCounts(incoming: MessageDirection = MessageDirection.INCOMING): Flow<List<UnreadCount>>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM message JOIN conversation ON conversation.id = message.conversationId
+        WHERE message.conversationId = :conversationId
+        AND message.direction = :incoming AND message.createdAt > conversation.lastReadAt
+        """
+    )
+    suspend fun getUnreadCount(conversationId: String, incoming: MessageDirection = MessageDirection.INCOMING): Int
 
     // Milestone 6: which of these ids (from a peer's relay gossip inventory) this device
     // has already fully received or sent as a real Message, so gossip doesn't re-request
@@ -68,7 +114,7 @@ interface MessageDao {
     // D-086: text messages only. The coordinator resends with sendMessage, which would
     // turn an unfinished attachment into an empty text message, and its ack would then
     // mark the attachment Delivered. Attachments are offered again by an open chat
-    // instead (D-102, getFailedOutgoingAttachments below).
+    // instead (D-102, getUnsentOutgoingAttachments below).
     @Query(
         """
         SELECT * FROM message
@@ -106,20 +152,24 @@ interface MessageDao {
     ): List<Message>
 
     // D-102: this conversation's own photos and files that failed to send, oldest first,
-    // so an open chat can offer them again while the person is in range.
+    // so an open chat can offer them again while the person is in range. D-110: and those
+    // still waiting to go (SENDING), such as a photo picked with no connection. One whose
+    // offer is out right now is SENDING too, but it holds the Wi-Fi Direct slot, and the
+    // resend loop doesn't look while the slot is held.
     @Query(
         """
         SELECT * FROM message
         WHERE conversationId = :conversationId
         AND direction = :outgoing
-        AND status = :failed
+        AND (status = :failed OR status = :sending)
         AND attachmentState IS NOT NULL
         ORDER BY createdAt ASC
         """
     )
-    suspend fun getFailedOutgoingAttachments(
+    suspend fun getUnsentOutgoingAttachments(
         conversationId: String,
         outgoing: MessageDirection = MessageDirection.OUTGOING,
-        failed: MessageStatus = MessageStatus.FAILED
+        failed: MessageStatus = MessageStatus.FAILED,
+        sending: MessageStatus = MessageStatus.SENDING
     ): List<Message>
 }

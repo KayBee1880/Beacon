@@ -234,7 +234,8 @@ fun BeaconTheme(choice: ThemeChoice = ThemeChoice.SYSTEM, content: @Composable (
                 if (dark || lightNavIconsSupported) colorScheme.surface.toArgb() else Color.Black.toArgb()
             val insetsController = WindowCompat.getInsetsController(window, view)
             insetsController.isAppearanceLightStatusBars = !dark
-            insetsController.isAppearanceLightNavigationBars = !dark
+            // Dark buttons only where the bar is light; on API 26 the bar above is black.
+            insetsController.isAppearanceLightNavigationBars = !dark && lightNavIconsSupported
         }
     }
 

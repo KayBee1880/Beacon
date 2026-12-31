@@ -30,6 +30,16 @@
     <!-- D-097: scanning a contact card's QR code. Asked for only when you tap Scan. -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- D-111: notifications for new messages. Asked for on Android 13 and later, once,
+         alongside the Wi-Fi Direct permission; Beacon works without it. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- D-112: BeaconService keeps Bluetooth listening while Beacon's screen is closed.
+         Install time permissions, nothing to ask for. The connected device type needs a
+         Bluetooth permission granted as well (Android 14), which Beacon already asks for. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- Not required: without a camera you can still add contacts by pasting a link. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -64,6 +74,12 @@
                 <data android:scheme="beacon" android:host="contact" />
             </intent-filter>
         </activity>
+
+        <!-- D-112: not exported; only Beacon itself can start it. -->
+        <service
+            android:name=".BeaconService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <!-- D-097: the library's scanner screen, allowed to turn with the phone. -->
         <activity

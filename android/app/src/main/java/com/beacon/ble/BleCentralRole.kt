@@ -110,7 +110,14 @@ class BleCentralRole(
     }
 
     fun stop() {
-        bluetoothManager.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        // D-108: stop() now also runs as Bluetooth is turning off, and some Android
+        // versions throw from stopScan once the adapter isn't fully on. The scan is gone
+        // with the adapter anyway; the clean-up below still has to happen.
+        try {
+            bluetoothManager.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+        } catch (e: IllegalStateException) {
+            BeaconLog.d(TAG, "Scan already stopped with Bluetooth")
+        }
         resolveSchedule.clear()
         _rssiByPeerId.value = emptyMap()
         _identityPublicKeyByDeviceAddress.value = emptyMap()

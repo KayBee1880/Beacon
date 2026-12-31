@@ -1,6 +1,9 @@
 package com.beacon
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -20,7 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +38,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,6 +57,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.beacon.ble.ActiveChatConnections
 import com.beacon.ble.BlePermissions
 import com.beacon.ble.PeerDiscovery
@@ -70,14 +80,21 @@ class MainActivity : ComponentActivity() {
     // D-094: a beacon://contact link that opened (or reopened) the app, waiting for
     // BeaconApp to show it on the Add contact screen.
     private val incomingContactLink = MutableStateFlow<String?>(null)
+    // D-111: the peer whose chat a tapped notification should open.
+    private val incomingOpenPeerId = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as BeaconApplication
-        if (savedInstanceState == null) incomingContactLink.value = contactLinkFrom(intent)
+        if (savedInstanceState == null) {
+            incomingContactLink.value = contactLinkFrom(intent)
+            incomingOpenPeerId.value = openPeerIdFrom(intent)
+        }
         setContent {
             val themeChoice by app.themeSettings.choice.collectAsState()
+            val backgroundListening by app.backgroundListeningSettings.enabled.collectAsState()
             val contactLink by incomingContactLink.collectAsState()
+            val openPeerId by incomingOpenPeerId.collectAsState()
             BeaconTheme(choice = themeChoice) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     BeaconApp(
@@ -88,10 +105,19 @@ class MainActivity : ComponentActivity() {
                         relayEnvelopeRepository = app.relayEnvelopeRepository,
                         activeChatConnections = app.activeChatConnections,
                         peerDiscovery = app.peerDiscovery,
+                        discoveryKeeper = app.discoveryKeeper,
+                        messageNotifier = app.messageNotifier,
                         themeChoice = themeChoice,
                         onThemeChoice = app.themeSettings::set,
+                        backgroundListening = backgroundListening,
+                        onBackgroundListening = { on ->
+                            app.backgroundListeningSettings.set(on)
+                            if (on) BeaconService.start(this) else BeaconService.stop(this)
+                        },
                         incomingContactLink = contactLink,
-                        onContactLinkHandled = { incomingContactLink.value = null }
+                        onContactLinkHandled = { incomingContactLink.value = null },
+                        openPeerId = openPeerId,
+                        onOpenPeerHandled = { incomingOpenPeerId.value = null }
                     )
                 }
             }
@@ -103,6 +129,18 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         contactLinkFrom(intent)?.let { incomingContactLink.value = it }
+        openPeerIdFrom(intent)?.let { incomingOpenPeerId.value = it }
+    }
+
+    // D-111: from a tapped message notification (MessageNotifier). Only opens a chat that
+    // already exists on this phone (BeaconApp looks the peer up), so another app sending
+    // this intent can do no more than the person could by tapping the chat themselves.
+    private fun openPeerIdFrom(intent: Intent?): String? =
+        if (intent?.action == ACTION_OPEN_CHAT) intent.getStringExtra(EXTRA_PEER_ID) else null
+
+    companion object {
+        const val ACTION_OPEN_CHAT = "com.beacon.action.OPEN_CHAT"
+        const val EXTRA_PEER_ID = "com.beacon.extra.PEER_ID"
     }
 
     private fun contactLinkFrom(intent: Intent?): String? {
@@ -121,10 +159,16 @@ private fun BeaconApp(
     relayEnvelopeRepository: RelayEnvelopeRepository,
     activeChatConnections: ActiveChatConnections,
     peerDiscovery: PeerDiscovery,
+    messageNotifier: MessageNotifier,
+    discoveryKeeper: DiscoveryKeeper,
     themeChoice: ThemeChoice,
     onThemeChoice: (ThemeChoice) -> Unit,
+    backgroundListening: Boolean,
+    onBackgroundListening: (Boolean) -> Unit,
     incomingContactLink: String?,
-    onContactLinkHandled: () -> Unit
+    onContactLinkHandled: () -> Unit,
+    openPeerId: String?,
+    onOpenPeerHandled: () -> Unit
 ) {
     val identity by identityRepository.observe().collectAsState(initial = null)
     val currentIdentity = identity
@@ -153,24 +197,44 @@ private fun BeaconApp(
     val wifiPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
+    // D-111: the notification permission (Android 13 and later) goes in the same request:
+    // Android shows one permission request at a time, and a second launched alongside the
+    // first can be dropped. Not a gate either; without it there are just no notifications.
     var askedForWifiPermission by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        if (!askedForWifiPermission && !WifiDirectPermissions.allGranted(context)) {
+        val missing = buildList {
+            if (!WifiDirectPermissions.allGranted(context)) addAll(WifiDirectPermissions.required())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (!askedForWifiPermission && missing.isNotEmpty()) {
             askedForWifiPermission = true
-            wifiPermissionLauncher.launch(WifiDirectPermissions.required())
+            wifiPermissionLauncher.launch(missing.toTypedArray())
         }
     }
 
-    // Discovery's lifecycle is tied to having an identity at all, not to which screen is
-    // currently visible: it has to keep running in the background while a chat is open
-    // too, both so this device stays connectable (BlePeripheralRole) and so other peers
-    // keep resolving. Tying this to the Nearby screen's own composition instead (as
-    // Milestone 2 originally did, before there was a second screen to navigate to) would
-    // tear discovery down the moment either side of a chat navigates away from it,
-    // closing the very GATT server the chat connection depends on.
-    DisposableEffect(currentIdentity) {
-        peerDiscovery.start(currentIdentity)
-        onDispose { peerDiscovery.stop() }
+    // D-112: this screen keeps discovery running for as long as it exists, as it always
+    // has: it has to keep running while a chat is open too, both so this device stays
+    // connectable (BlePeripheralRole) and so other peers keep resolving. BeaconService
+    // holds it as well when "Receive with Beacon closed" is on, so closing the screen
+    // (Back, swiping Beacon away) then no longer stops messages arriving.
+    val screenHolder = remember { Any() }
+    DisposableEffect(discoveryKeeper) {
+        discoveryKeeper.hold(screenHolder)
+        onDispose { discoveryKeeper.release(screenHolder) }
+    }
+    // The service is started each time Beacon comes on screen, which also brings it back
+    // if Android ever stopped it (start does nothing with the switch off). Never stopped
+    // from here. The observer replays ON_START when added to a screen that's already
+    // showing, which covers the first run, right after permission is granted.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) BeaconService.start(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     var selectedPeer by remember { mutableStateOf<Peer?>(null) }
@@ -189,6 +253,24 @@ private fun BeaconApp(
             onContactLinkHandled()
         }
     }
+
+    // D-111: a tapped notification opens that chat, on top of whatever was showing.
+    LaunchedEffect(openPeerId) {
+        val peerId = openPeerId ?: return@LaunchedEffect
+        onOpenPeerHandled()
+        val opened = peerRepository.get(peerId) ?: return@LaunchedEffect
+        showAddContact = false
+        addContactLink = null
+        showShareContact = false
+        showDiagnostics = false
+        topLevelTab = TopLevelTab.CHATS
+        selectedPeer = opened
+    }
+
+    // D-111: total unread, for the Chats tab's badge.
+    val unreadByConversation by remember(messageRepository) { messageRepository.observeUnreadCounts() }
+        .collectAsState(initial = emptyMap())
+    val totalUnread = unreadByConversation.values.sum()
 
     // D-105: before the chat, so a contact link tapped inside a chat opens on top of it;
     // Back returns to that chat, and adding the contact opens theirs.
@@ -226,6 +308,7 @@ private fun BeaconApp(
             peerRepository = peerRepository,
             relayEnvelopeRepository = relayEnvelopeRepository,
             activeChatConnections = activeChatConnections,
+            messageNotifier = messageNotifier,
             onBack = { selectedPeer = null }
         )
         return
@@ -261,6 +344,7 @@ private fun BeaconApp(
                     messageRepository = messageRepository,
                     peerRepository = peerRepository,
                     peerDiscovery = peerDiscovery,
+                    unreadByConversation = unreadByConversation,
                     onPeerSelected = { selectedPeer = it },
                     onAddContact = { showAddContact = true }
                 )
@@ -273,6 +357,8 @@ private fun BeaconApp(
                     identity = currentIdentity,
                     themeChoice = themeChoice,
                     onThemeChoice = onThemeChoice,
+                    backgroundListening = backgroundListening,
+                    onBackgroundListening = onBackgroundListening,
                     onShareContact = { showShareContact = true },
                     onDiagnostics = { showDiagnostics = true }
                 )
@@ -281,7 +367,12 @@ private fun BeaconApp(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
             TopLevelTab.entries.forEach { tab ->
-                BeaconNavItem(tab, selected = topLevelTab == tab, onClick = { topLevelTab = tab })
+                BeaconNavItem(
+                    tab,
+                    selected = topLevelTab == tab,
+                    badgeCount = if (tab == TopLevelTab.CHATS) totalUnread else 0,
+                    onClick = { topLevelTab = tab }
+                )
             }
         }
     }
@@ -292,8 +383,10 @@ private fun BeaconApp(
 // Beacon draws its own icons; replaces D-027/D-048's text-only tabs.
 private enum class TopLevelTab { CHATS, MESH, YOU }
 
+// BadgedBox is marked experimental in some Material 3 versions; the opt-in costs nothing where it isn't.
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RowScope.BeaconNavItem(tab: TopLevelTab, selected: Boolean, onClick: () -> Unit) {
+private fun RowScope.BeaconNavItem(tab: TopLevelTab, selected: Boolean, badgeCount: Int, onClick: () -> Unit) {
     val (icon: ImageVector, label: Int) = when (tab) {
         TopLevelTab.CHATS -> BeaconIcons.Chats to R.string.nav_chats
         TopLevelTab.MESH -> BeaconIcons.Mesh to R.string.nav_mesh
@@ -303,7 +396,18 @@ private fun RowScope.BeaconNavItem(tab: TopLevelTab, selected: Boolean, onClick:
     NavigationBarItem(
         selected = selected,
         onClick = onClick,
-        icon = { Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp)) },
+        icon = {
+            // D-111: unread messages across all chats, on the Chats tab.
+            BadgedBox(badge = {
+                if (badgeCount > 0) {
+                    Badge(containerColor = colors.primary, contentColor = colors.onPrimary) {
+                        Text(if (badgeCount > 99) "99+" else badgeCount.toString())
+                    }
+                }
+            }) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+            }
+        },
         label = { Text(stringResource(label), style = MaterialTheme.typography.labelMedium) },
         colors = NavigationBarItemDefaults.colors(
             selectedIconColor = colors.onPrimaryContainer,

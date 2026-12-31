@@ -1,7 +1,14 @@
 package com.beacon.ble
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.beacon.data.ConversationRepository
+import com.beacon.diagnostics.BeaconLog
 import com.beacon.data.Identity
 import com.beacon.data.IdentityRepository
 import com.beacon.data.MessageRepository
@@ -94,13 +101,70 @@ class BlePeerDiscovery(
     override val latestDeviceAddressByPeerId: StateFlow<Map<String, String>> =
         central.latestDeviceAddressByPeerId
 
+    // D-108: Bluetooth turned off takes the scan, the advertisement and the GATT server
+    // down with it, and turned back on brings none of them back. Before this, a phone
+    // whose Bluetooth had been off stayed invisible and deaf until Beacon's screen was
+    // closed and reopened: messages waiting for it, or from it, never went. So discovery
+    // follows the adapter: the roles stop when it goes off and start again when it's on.
+    private val appContext = context.applicationContext
+    private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    // Set between start() and stop(); main thread only (start/stop come from DiscoveryKeeper
+    // on the main thread, D-112, and the receiver below runs there too), so no locking.
+    private var startedIdentity: Identity? = null
+    private var rolesRunning = false
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> {
+                    BeaconLog.d(TAG, "Bluetooth is on; starting discovery again")
+                    startedIdentity?.let(::startRoles)
+                }
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    if (rolesRunning) BeaconLog.d(TAG, "Bluetooth is going off; stopping discovery")
+                    stopRoles()
+                }
+            }
+        }
+    }
+
     override fun start(identity: Identity) {
+        startedIdentity = identity
+        ContextCompat.registerReceiver(
+            appContext,
+            bluetoothStateReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        // Started with Bluetooth off: the receiver starts the roles once it's on.
+        if (bluetoothManager.adapter?.isEnabled == true) startRoles(identity)
+    }
+
+    override fun stop() {
+        startedIdentity = null
+        try {
+            appContext.unregisterReceiver(bluetoothStateReceiver)
+        } catch (e: IllegalArgumentException) {
+            // Not registered: stop() without a start(), nothing to undo.
+        }
+        stopRoles()
+    }
+
+    private fun startRoles(identity: Identity) {
+        if (rolesRunning) return
+        rolesRunning = true
         peripheral.start(identity)
         central.start()
     }
 
-    override fun stop() {
+    private fun stopRoles() {
+        if (!rolesRunning) return
+        rolesRunning = false
         central.stop()
         peripheral.stop()
+    }
+
+    private companion object {
+        const val TAG = "BlePeerDiscovery"
     }
 }

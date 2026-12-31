@@ -117,3 +117,14 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         db.execSQL("ALTER TABLE relay_envelope ADD COLUMN ackedMessageId TEXT")
     }
 }
+
+// D-111: Conversation.lastReadAt, for unread counts and notifications. Existing
+// conversations start as read up to their newest message, so the upgrade doesn't show
+// every message ever received as new. The DEFAULT matches the entity's
+// @ColumnInfo(defaultValue = "0"), which Room's schema check compares.
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE conversation ADD COLUMN lastReadAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("UPDATE conversation SET lastReadAt = lastMessageAt")
+    }
+}

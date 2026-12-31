@@ -37,6 +37,12 @@ object BeaconGattProfile {
     // TX_CHARACTERISTIC_UUID. Every GATT stack recognizes this exact value.
     val CLIENT_CHARACTERISTIC_CONFIG_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+    // D-106: the status the peripheral answers a write with when the frame needs a session
+    // it doesn't have, because its GATT server restarted (the app was closed and reopened)
+    // while the central's link stayed up. 0x80 is the first of the ATT error codes the
+    // Bluetooth spec leaves to applications. The central reconnects and handshakes again.
+    const val SESSION_UNKNOWN_STATUS = 0x80
+
     private const val FINGERPRINT_LENGTH_BYTES = 16
 
     /** First 16 bytes of SHA-256(publicKey), small enough to fit the advertisement, see §2. */

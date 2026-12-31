@@ -168,6 +168,23 @@ class MessageRepositoryTest {
         assertEquals(MessageStatus.DELIVERED, requireNotNull(messageDao.get(message.id)).status)
     }
 
+    // D-107: a resend whose link dropped reports its failure with the copy it was given,
+    // read before the ack from the first send came in.
+    @Test
+    fun `a late failure for a stale copy leaves a delivered message delivered`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val staleCopy = outgoingMessage().copy(status = MessageStatus.SENT)
+        messageDao.stored.add(staleCopy)
+        repository.markDelivered(staleCopy)
+
+        val retried = repository.scheduleRetry(staleCopy)
+        val failed = repository.markFailed(staleCopy)
+
+        assertEquals(MessageStatus.DELIVERED, retried.status)
+        assertEquals(MessageStatus.DELIVERED, failed.status)
+        assertEquals(MessageStatus.DELIVERED, requireNotNull(messageDao.get(staleCopy.id)).status)
+    }
+
     // D-086: the startup cleanup's logic, on the in-memory fake. The real SQL is covered
     // by BeaconDatabaseTest.interruptedAttachmentsFailAtStartupAndAreNeverRetriedAsText.
     @Test
@@ -303,8 +320,9 @@ class MessageRepositoryTest {
 
     // D-102: what an open chat offers again. Only this conversation's own attachments that
     // failed, oldest first, and only while the sender's copy of the file is still here.
+    // D-110: a photo still waiting for its first try (picked with no connection) too.
     @Test
-    fun `getFailedOutgoingAttachments lists this chat's failed attachments that still have their file`() = runTest {
+    fun `getUnsentOutgoingAttachments lists this chat's failed and waiting attachments that still have their file`() = runTest {
         val (repository, messageDao, _) = newRepository()
         val conversationId = UUID.randomUUID().toString()
         val file = File.createTempFile("beacon-photo", null).apply { deleteOnExit() }
@@ -321,11 +339,13 @@ class MessageRepositoryTest {
         val delivered = attachment(4_000L, MessageStatus.DELIVERED)
         val otherChat = attachment(5_000L, MessageStatus.FAILED, conversation = UUID.randomUUID().toString())
         val failedText = outgoingMessage(conversationId = conversationId).copy(status = MessageStatus.FAILED)
-        messageDao.stored.addAll(listOf(newerFailed, olderFailed, fileGone, delivered, otherChat, failedText))
+        val waiting = attachment(1_500L, MessageStatus.SENDING)
+        val moving = attachment(6_000L, MessageStatus.SENT)
+        messageDao.stored.addAll(listOf(newerFailed, olderFailed, fileGone, delivered, otherChat, failedText, waiting, moving))
 
         assertEquals(
-            listOf(olderFailed.id, newerFailed.id),
-            repository.getFailedOutgoingAttachments(conversationId).map { it.id }
+            listOf(olderFailed.id, waiting.id, newerFailed.id),
+            repository.getUnsentOutgoingAttachments(conversationId).map { it.id }
         )
     }
 
@@ -338,6 +358,21 @@ class MessageRepositoryTest {
         repository.prepareAttachmentResend(failed)
 
         assertEquals(MessageStatus.SENDING, messageDao.get(failed.id)?.status)
+    }
+
+    // D-110: the resend loop works from a copy it read a moment earlier; a photo that was
+    // confirmed in between stays Delivered.
+    @Test
+    fun `prepareAttachmentResend leaves a delivered attachment delivered`() = runTest {
+        val (repository, messageDao, _) = newRepository()
+        val staleCopy = outgoingMessage().copy(status = MessageStatus.FAILED, attachmentState = AttachmentState.LOCAL)
+        messageDao.stored.add(staleCopy)
+        repository.markDelivered(staleCopy)
+
+        val result = repository.prepareAttachmentResend(staleCopy)
+
+        assertEquals(MessageStatus.DELIVERED, result.status)
+        assertEquals(MessageStatus.DELIVERED, messageDao.get(staleCopy.id)?.status)
     }
 
     // D-102: the sender offers a photo again after its own try failed, which can happen

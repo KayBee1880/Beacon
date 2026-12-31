@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -171,7 +172,10 @@ private suspend fun shareQrPicture(context: Context, link: String, pictureText: 
 private fun copyToClipboard(context: Context, link: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.share_title), link))
-    Toast.makeText(context, R.string.share_copied, Toast.LENGTH_SHORT).show()
+    // Android 13 and later show their own copy confirmation; a toast would repeat it.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        Toast.makeText(context, R.string.share_copied, Toast.LENGTH_SHORT).show()
+    }
 }
 
 // A full-width rounded button with an icon, filled for the main action, outlined otherwise.

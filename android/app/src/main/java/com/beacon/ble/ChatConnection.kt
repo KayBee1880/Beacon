@@ -1,13 +1,18 @@
 package com.beacon.ble
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.beacon.diagnostics.BeaconLog
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
@@ -15,6 +20,7 @@ import com.beacon.data.ConversationRepository
 import com.beacon.data.Identity
 import com.beacon.data.Message
 import com.beacon.data.MessageRepository
+import com.beacon.data.MessageStatus
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
 import com.beacon.wifidirect.WifiDirectFileTransfer
@@ -125,12 +131,57 @@ class ChatConnection(
     // D-100: notifications from the peer's GATT server arrive in pieces too.
     private val reassembler = FrameReassembler()
 
+    // D-109: Bluetooth turned off ends this link, but Android often sends no disconnect
+    // callback for it. The chat then still said READY: a text went into a link that was
+    // gone (one tick), a photo could still be attached and offered, and ChatScreen kept
+    // waiting for the link to end, so it never reconnected once Bluetooth was back, and
+    // the background retry stayed out of its way (D-024). Listening for the adapter
+    // itself ends the link for certain.
+    private val appContext = context.applicationContext
+    private var bluetoothReceiverRegistered = false
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> onBluetoothOff()
+            }
+        }
+    }
+
     fun connect(device: BluetoothDevice) {
         _state.value = ChatConnectionState.CONNECTING
+        if (!bluetoothReceiverRegistered) {
+            ContextCompat.registerReceiver(
+                appContext,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            bluetoothReceiverRegistered = true
+        }
         gatt = device.connectGatt(context, false, gattCallback)
     }
 
+    // D-109: the same ending as any other failure: what was waiting to be written goes to
+    // the usual retry path, the state says FAILED, and whoever holds this connection
+    // calls disconnect() as it does for every finished link.
+    private fun onBluetoothOff() {
+        if (_state.value == ChatConnectionState.FAILED || _state.value == ChatConnectionState.DISCONNECTED) return
+        BeaconLog.w(TAG, "Bluetooth turned off; ending this link")
+        handshakeTimeoutJob?.cancel()
+        sessionKey = null
+        synchronized(writeLock) { abandonWrites() }
+        _state.value = ChatConnectionState.FAILED
+    }
+
     fun disconnect() {
+        if (bluetoothReceiverRegistered) {
+            bluetoothReceiverRegistered = false
+            try {
+                appContext.unregisterReceiver(bluetoothStateReceiver)
+            } catch (e: IllegalArgumentException) {
+                // Already gone; nothing to undo.
+            }
+        }
         handshakeTimeoutJob?.cancel()
         handshakeTimeoutJob = null
         gatt?.disconnect()
@@ -189,6 +240,8 @@ class ChatConnection(
         // D-103: one Wi-Fi Direct transfer at a time on this phone, either direction. If
         // one is under way (a photo arriving, or another being sent), this waits for it,
         // still showing the clock, rather than tearing its group down.
+        // Logged when it has to wait, so a photo sitting on the clock shows why.
+        if (WifiDirectTransferGate.isBusy()) BeaconLog.w(TAG, "Wi-Fi Direct is busy with another transfer; the attachment waits for it")
         val claimed = withTimeoutOrNull(GATE_WAIT_MS) {
             while (!WifiDirectTransferGate.tryClaim(message.id)) delay(GATE_POLL_MS)
             true
@@ -202,6 +255,14 @@ class ChatConnection(
         if (sessionKey !== key) {
             WifiDirectTransferGate.release(message.id)
             messageRepository.markFailed(message)
+            return
+        }
+        // D-110: two tries of one photo can overlap (the person picks it as the chat
+        // connects, and the resend loop finds it waiting). The second waits for the slot;
+        // by then the first may have delivered it, and offering it again would only send
+        // the whole file twice.
+        if (messageRepository.getById(message.id)?.status == MessageStatus.DELIVERED) {
+            WifiDirectTransferGate.release(message.id)
             return
         }
         val offer = AttachmentOffer(
@@ -239,6 +300,9 @@ class ChatConnection(
                 if (!response.accepted || group == null) {
                     // Declined: the other phone was busy with a transfer of its own (D-103)
                     // or couldn't host a group. The open chat offers it again (D-102).
+                    // Logged so a photo that keeps going back to the clock can be traced
+                    // from this side; before, a decline left nothing in this phone's log.
+                    BeaconLog.w(TAG, "The other phone declined an attachment offer (busy, or couldn't host a Wi-Fi Direct group)")
                     withContext(NonCancellable) { messageRepository.markFailed(message) }
                     return@launch
                 }
@@ -302,9 +366,26 @@ class ChatConnection(
             gatt?.writeCharacteristic(characteristic) == true
         }
         if (!started) {
-            BeaconLog.w(TAG, "A write to the peer didn't start")
-            finishWriteInFlight(success = false)
+            // D-109: with one write in flight at a time, a write that won't start means the
+            // link is gone, not busy. On the S22 a link left over from Bluetooth being off
+            // refused every write for an hour while the chat still said connected. End it,
+            // so the chat reconnects and resends, instead of trying the next write the same way.
+            BeaconLog.w(TAG, "A write to the peer didn't start; ending this link")
+            abandonWrites()
+            sessionKey = null
+            _state.value = ChatConnectionState.FAILED
+            gatt?.disconnect()
         }
+    }
+
+    // Called with writeLock held: what's in flight and queued goes to the retry path, and
+    // nothing more is written on this link.
+    private fun abandonWrites() {
+        writeInFlight?.let(::failPendingWrite)
+        writeQueue.forEach(::failPendingWrite)
+        writeInFlight = null
+        inFlightChunks.clear()
+        writeQueue.clear()
     }
 
     // Called with writeLock held: the frame in flight is done, one way or the other.
@@ -322,6 +403,14 @@ class ChatConnection(
             }
         }
         processNextWrite()
+    }
+
+    // D-106: the same as every other failure path here: FAILED first, then disconnect, so
+    // the DISCONNECTED callback that follows doesn't hide the failure from ChatScreen.
+    private fun failAndDisconnect(gatt: BluetoothGatt) {
+        sessionKey = null
+        _state.value = ChatConnectionState.FAILED
+        gatt.disconnect()
     }
 
     private fun failPendingWrite(write: PendingWrite) {
@@ -413,6 +502,19 @@ class ChatConnection(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (status == BeaconGattProfile.SESSION_UNKNOWN_STATUS) {
+                // D-106: the peer's GATT server restarted and no longer knows this session.
+                // Everything written from here on would be dropped there, so start over:
+                // ChatScreen reconnects, handshakes, and resends what wasn't delivered.
+                BeaconLog.w(TAG, "Peer no longer knows this session; reconnecting")
+                synchronized(writeLock) {
+                    // Not finishWriteInFlight: that would start the next queued write,
+                    // which the peer would refuse the same way.
+                    abandonWrites()
+                }
+                failAndDisconnect(gatt)
+                return
+            }
             synchronized(writeLock) {
                 if (writeInFlight == null) return
                 when {
@@ -422,6 +524,17 @@ class ChatConnection(
                     else -> finishWriteInFlight(success = true)
                 }
             }
+        }
+
+        // D-106: the peer's GATT services were removed and added again, which is what its
+        // app closing and reopening looks like from here. Its new server has no session
+        // for this link and no record of this side's notification subscription, so
+        // nothing it would send could reach us. Reconnect at once rather than wait for a
+        // refused write. Only called on API 31 and later; older phones rely on the
+        // refused write (SESSION_UNKNOWN_STATUS) alone.
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            BeaconLog.w(TAG, "Peer's GATT services changed; reconnecting")
+            failAndDisconnect(gatt)
         }
 
         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")

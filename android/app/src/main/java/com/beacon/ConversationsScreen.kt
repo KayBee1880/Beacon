@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -79,7 +83,8 @@ private data class ChatRowState(
 
 private data class AroundYouPeer(val peer: Peer, val signal: SignalStrength)
 
-// D-091: the chat list's folders. Reach, not read state: Beacon doesn't track unread yet.
+// D-091: the chat list's folders, by reach. D-111: read state now shows as a count on each
+// row instead of a folder of its own.
 private enum class ChatFilter { ALL, IN_RANGE, OUT_OF_RANGE }
 
 // D-088: the Chats tab, Beacon's home screen. The old Nearby list (Milestone 2's
@@ -92,6 +97,9 @@ fun ConversationsScreen(
     messageRepository: MessageRepository,
     peerRepository: PeerRepository,
     peerDiscovery: PeerDiscovery,
+    // D-111: unread incoming messages per conversation id (BeaconApp collects it once for
+    // this list and the Chats tab's badge).
+    unreadByConversation: Map<String, Int>,
     onPeerSelected: (Peer) -> Unit,
     onAddContact: () -> Unit
 ) {
@@ -184,7 +192,7 @@ fun ConversationsScreen(
             }
         } else {
             items(visibleRows, key = { it.conversation.id }) { row ->
-                ChatRow(row, onClick = { onPeerSelected(row.peer) })
+                ChatRow(row, unread = unreadByConversation[row.conversation.id] ?: 0, onClick = { onPeerSelected(row.peer) })
             }
         }
     }
@@ -288,7 +296,7 @@ private fun LookingForPeople() {
 }
 
 @Composable
-private fun ChatRow(row: ChatRowState, onClick: () -> Unit) {
+private fun ChatRow(row: ChatRowState, unread: Int, onClick: () -> Unit) {
     val context = LocalContext.current
     val inRange = row.reachability == PeerReachability.DIRECT
     Row(
@@ -316,10 +324,11 @@ private fun ChatRow(row: ChatRowState, onClick: () -> Unit) {
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(8.dp))
+                // D-111: the time turns to the accent color while there's something unread.
                 Text(
                     formatListTime(context, row.conversation.lastMessageAt),
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (unread > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Spacer(Modifier.height(3.dp))
@@ -328,7 +337,13 @@ private fun ChatRow(row: ChatRowState, onClick: () -> Unit) {
                     Tag(stringResource(R.string.chats_tag_via_mesh))
                     Spacer(Modifier.width(6.dp))
                 }
-                PreviewLine(row.latest)
+                Box(modifier = Modifier.weight(1f)) {
+                    PreviewLine(row.latest, unread = unread > 0)
+                }
+                if (unread > 0) {
+                    Spacer(Modifier.width(8.dp))
+                    UnreadBadge(unread)
+                }
             }
         }
     }
@@ -337,8 +352,14 @@ private fun ChatRow(row: ChatRowState, onClick: () -> Unit) {
 // D-090: the newest message, one line. Your own messages lead with their delivery tick,
 // attachments with a photo or file icon and "Photo" or the file's name.
 @Composable
-private fun PreviewLine(latest: Message?) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+private fun PreviewLine(latest: Message?, unread: Boolean) {
+    // D-111: unread previews in full color and bolder, so they stand out down the list.
+    val muted = if (unread) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+    val previewStyle = if (unread) {
+        MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+    } else {
+        MaterialTheme.typography.bodyMedium
+    }
     if (latest == null) {
         Text(stringResource(R.string.chats_preview_empty), style = MaterialTheme.typography.bodyMedium, color = muted, maxLines = 1)
         return
@@ -361,6 +382,29 @@ private fun PreviewLine(latest: Message?) {
         } else {
             latest.content
         }
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, style = previewStyle, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+// D-111: how many messages in this chat are unread; 99+ past that.
+@Composable
+private fun UnreadBadge(count: Int) {
+    // Through Resources rather than pluralStringResource, which this Compose version may
+    // still mark experimental.
+    val description = LocalContext.current.resources.getQuantityString(R.plurals.chats_unread_description, count, count)
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary)
+            .clearAndSetSemantics { contentDescription = description }
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            if (count > 99) "99+" else count.toString(),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onPrimary
+        )
     }
 }

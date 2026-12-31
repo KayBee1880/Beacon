@@ -14,7 +14,7 @@ import java.security.SecureRandom
 
 @Database(
     entities = [Identity::class, Peer::class, Conversation::class, Message::class, RelayEnvelope::class],
-    version = 5,
+    version = 6,
     // Milestone 14 (D-068): on starting now, not reconstructed for versions 1-4, which
     // were never captured. room.schemaLocation (build.gradle.kts) is where KSP writes
     // the exported JSON.
@@ -60,7 +60,7 @@ abstract class BeaconDatabase : RoomDatabase() {
                 // everything; only a downgrade (a real, ordinary development-time
                 // occurrence, never a legitimate production path) still falls back
                 // destructively.
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .fallbackToDestructiveMigrationOnDowngrade()
                 .build()
         }

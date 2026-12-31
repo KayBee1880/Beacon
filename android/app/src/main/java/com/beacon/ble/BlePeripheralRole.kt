@@ -191,12 +191,16 @@ class BlePeripheralRole(
             // D-100: each write is one piece of a frame; ChatGattServer only ever sees whole
             // frames. Pieces are sized to fit one write, so a prepared (long) write never
             // comes from Beacon and isn't handled.
+            var status = BluetoothGatt.GATT_SUCCESS
             if (characteristic.uuid == BeaconGattProfile.RX_CHARACTERISTIC_UUID && !preparedWrite) {
                 val reassembler = reassemblerByDeviceAddress.getOrPut(device.address) { FrameReassembler() }
-                reassembler.accept(value)?.let { frame -> chatGattServer?.onWrite(device, frame) }
+                val handled = reassembler.accept(value)?.let { frame -> chatGattServer?.onWrite(device, frame) } ?: true
+                // D-106: refused on the frame's last piece, which is the write the sender
+                // is waiting on to call the frame sent.
+                if (!handled) status = BeaconGattProfile.SESSION_UNKNOWN_STATUS
             }
             if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+                gattServer?.sendResponse(device, requestId, status, offset, null)
             }
         }
 
@@ -294,7 +298,13 @@ class BlePeripheralRole(
             pendingServices.clear()
             pendingAdvertisement = null
         }
-        advertiser?.stopAdvertising(advertiseCallback)
+        // D-108: as in BleCentralRole.stop, this can run while Bluetooth is turning off,
+        // when some Android versions throw instead of stopping what's already gone.
+        try {
+            advertiser?.stopAdvertising(advertiseCallback)
+        } catch (e: IllegalStateException) {
+            BeaconLog.d(TAG, "Advertising already stopped with Bluetooth")
+        }
         advertiser = null
         gattServer?.close()
         gattServer = null

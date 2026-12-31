@@ -100,7 +100,7 @@ fun AddContactScreen(
         check(contents)
     }
 
-    // D-098: a card that arrived as a picture (Share link sends one) can't be scanned by
+    // D-098: a card that arrived as a picture (Share QR picture sends one) can't be scanned by
     // the camera of the phone it's on, so read the QR code out of the picture instead.
     // GetContent rather than the photo picker, so Downloads (where Quick Share and
     // Bluetooth put received files) can be browsed too.
@@ -134,10 +134,14 @@ fun AddContactScreen(
                         saving = true
                         scope.launch {
                             val card = valid.card
-                            peerRepository.recordFromContactCard(card.identityPublicKey, card.displayName, card.encryptionPublicKey)
-                            conversationRepository.getOrCreate(card.identityPublicKey)
-                            val peer = peerRepository.get(card.identityPublicKey)
-                            saving = false
+                            // finally: a failed save mustn't leave the buttons disabled.
+                            val peer = try {
+                                peerRepository.recordFromContactCard(card.identityPublicKey, card.displayName, card.encryptionPublicKey)
+                                conversationRepository.getOrCreate(card.identityPublicKey)
+                                peerRepository.get(card.identityPublicKey)
+                            } finally {
+                                saving = false
+                            }
                             if (peer != null) onContactAdded(peer)
                         }
                     },
@@ -233,7 +237,7 @@ private fun ConfirmCard(
             )
             Spacer(Modifier.height(10.dp))
             Text(
-                stringResource(R.string.profile_id_label),
+                stringResource(R.string.add_confirm_id_label),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

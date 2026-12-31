@@ -13,6 +13,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class FakeMessageDao : MessageDao {
     val stored = mutableListOf<Message>()
 
+    // D-111: stands in for the real queries' join with the conversation table. A test
+    // that counts unread points this at its FakeConversationDao.
+    var lastReadAt: (conversationId: String) -> Long = { 0L }
+
+    private fun unreadIn(conversationId: String, incoming: MessageDirection) =
+        stored.count { it.conversationId == conversationId && it.direction == incoming && it.createdAt > lastReadAt(conversationId) }
+
+    override fun observeUnreadCounts(incoming: MessageDirection): Flow<List<UnreadCount>> =
+        MutableStateFlow(
+            stored.map { it.conversationId }.distinct()
+                .map { UnreadCount(it, unreadIn(it, incoming)) }
+                .filter { it.count > 0 }
+        )
+
+    override suspend fun getUnreadCount(conversationId: String, incoming: MessageDirection): Int =
+        unreadIn(conversationId, incoming)
+
     override suspend fun insert(message: Message) {
         check(stored.none { it.id == message.id }) { "Duplicate id inserted via insert(), createOutgoing's own contract" }
         stored.add(message)
@@ -28,6 +45,20 @@ class FakeMessageDao : MessageDao {
         val index = stored.indexOfFirst { it.id == message.id }
         if (index >= 0) stored[index] = message
     }
+
+    private fun updateById(messageId: String, change: (Message) -> Message?) {
+        val index = stored.indexOfFirst { it.id == messageId }
+        if (index >= 0) change(stored[index])?.let { stored[index] = it }
+    }
+
+    override suspend fun setStatusUnlessDelivered(messageId: String, status: MessageStatus, delivered: MessageStatus) =
+        updateById(messageId) { if (it.status == delivered) null else it.copy(status = status) }
+
+    override suspend fun setDelivered(messageId: String, deliveredAt: Long, delivered: MessageStatus) =
+        updateById(messageId) { it.copy(status = delivered, deliveredAt = deliveredAt) }
+
+    override suspend fun setRetrySchedule(messageId: String, retryCount: Int, nextRetryAt: Long) =
+        updateById(messageId) { it.copy(retryCount = retryCount, nextRetryAt = nextRetryAt) }
 
     override fun observeForConversation(conversationId: String): Flow<List<Message>> =
         MutableStateFlow(stored.filter { it.conversationId == conversationId }.sortedBy { it.createdAt })
@@ -81,12 +112,14 @@ class FakeMessageDao : MessageDao {
         it.direction == outgoing && it.attachmentState != null && (it.status == sending || it.status == sent)
     }
 
-    override suspend fun getFailedOutgoingAttachments(
+    override suspend fun getUnsentOutgoingAttachments(
         conversationId: String,
         outgoing: MessageDirection,
-        failed: MessageStatus
+        failed: MessageStatus,
+        sending: MessageStatus
     ): List<Message> = stored.filter {
-        it.conversationId == conversationId && it.direction == outgoing && it.status == failed && it.attachmentState != null
+        it.conversationId == conversationId && it.direction == outgoing &&
+            (it.status == failed || it.status == sending) && it.attachmentState != null
     }.sortedBy { it.createdAt }
 }
 
@@ -107,6 +140,11 @@ class FakeConversationDao : ConversationDao {
     override suspend fun touch(conversationId: String, timestamp: Long) {
         val index = stored.indexOfFirst { it.id == conversationId }
         if (index >= 0) stored[index] = stored[index].copy(lastMessageAt = timestamp)
+    }
+
+    override suspend fun markRead(conversationId: String, timestamp: Long) {
+        val index = stored.indexOfFirst { it.id == conversationId }
+        if (index >= 0) stored[index] = stored[index].copy(lastReadAt = maxOf(stored[index].lastReadAt, timestamp))
     }
 }
 

@@ -31,4 +31,9 @@ interface ConversationDao {
     // origin-time sorting would hide it below conversations with no new activity at all.
     @Query("UPDATE conversation SET lastMessageAt = :timestamp WHERE id = :conversationId")
     suspend fun touch(conversationId: String, timestamp: Long)
+
+    // D-111: the conversation was on screen at this moment. MAX so a late call with an
+    // older time can't make already seen messages unread again.
+    @Query("UPDATE conversation SET lastReadAt = MAX(lastReadAt, :timestamp) WHERE id = :conversationId")
+    suspend fun markRead(conversationId: String, timestamp: Long)
 }

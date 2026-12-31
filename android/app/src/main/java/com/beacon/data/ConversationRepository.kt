@@ -19,4 +19,10 @@ class ConversationRepository(private val conversationDao: ConversationDao) {
         conversationDao.insert(conversation)
         return conversationDao.findByPeer(peerId) ?: conversation
     }
+
+    suspend fun get(conversationId: String): Conversation? = conversationDao.get(conversationId)
+
+    // D-111: everything that arrived in this conversation up to now has been seen.
+    suspend fun markRead(conversationId: String, at: Long = System.currentTimeMillis()) =
+        conversationDao.markRead(conversationId, at)
 }

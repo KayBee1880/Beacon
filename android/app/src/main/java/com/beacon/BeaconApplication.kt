@@ -48,11 +48,24 @@ class BeaconApplication : Application() {
     lateinit var themeSettings: ThemeSettings
         private set
 
+    // D-112: who keeps Bluetooth discovery running (the screen, BeaconService), and the
+    // You tab switch that decides whether the service runs with Beacon closed.
+    lateinit var discoveryKeeper: DiscoveryKeeper
+        private set
+
+    lateinit var backgroundListeningSettings: BackgroundListeningSettings
+        private set
+
+    // D-111: notifications for new messages, for as long as the process runs.
+    lateinit var messageNotifier: MessageNotifier
+        private set
+
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onCreate() {
         super.onCreate()
         themeSettings = ThemeSettings(this)
+        backgroundListeningSettings = BackgroundListeningSettings(this)
         database = BeaconDatabase.build(this)
         identityRepository = IdentityRepository(database.identityDao())
         peerRepository = PeerRepository(database.peerDao())
@@ -79,5 +92,13 @@ class BeaconApplication : Application() {
             activeChatConnections,
             applicationScope
         )
+        // Main thread: discovery's start and stop expect it.
+        discoveryKeeper = DiscoveryKeeper(
+            identityRepository.observe(),
+            peerDiscovery,
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        )
+        messageNotifier = MessageNotifier(this, messageRepository, conversationRepository, peerRepository, applicationScope)
+        messageNotifier.start()
     }
 }

@@ -110,6 +110,7 @@ Milestones 0 through 11 above are docs/00's original roadmap, in full. Everythin
 - [x] **Milestone 14: Real Room migrations** (design + code written, builds cleanly via `assembleDebug`; a real `Migration` for every version bump, 1→2 through 4→5, replacing the destructive fallback used until now; never actually run against a real prior-version database)
 - [x] **Milestone 15: Instrumented test infrastructure** (design + code written; a new `androidTest` suite closing the "real-device-only, deliberately not tested" gap named since Milestone 11; 12/12 tests passing via `connectedAndroidTest` on an emulator and on a physical Galaxy S22, 2026-12-18)
 - [x] **Milestone 16: Contact cards and sending through the mesh** ← current (design + code written; add someone from a signed QR code or link, and messages to anyone out of range go into the mesh at once; the Beacon ID is now a real fingerprint of the identity key; needs two phones to verify, and a third for a true relay)
+- [ ] **Milestone 17: Voice notes** (planned, not started; short voice notes sent over the Bluetooth chat link in pieces, not through Wi-Fi Direct or the mesh; see [docs/18](docs/18-milestone-17-voice-notes.md))
 
 Full roadmap with what each milestone delivers: [docs/00-foundations.md](docs/00-foundations.md#7-milestone-roadmap).
 

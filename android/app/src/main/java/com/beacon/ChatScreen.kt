@@ -69,6 +69,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -85,6 +86,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.beacon.ble.ActiveChatConnections
 import com.beacon.ble.ChatConnection
 import com.beacon.ble.ChatConnectionState
@@ -113,7 +116,10 @@ import com.beacon.wifidirect.WifiDirectTransferGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
@@ -140,6 +146,7 @@ fun ChatScreen(
     peerRepository: PeerRepository,
     relayEnvelopeRepository: RelayEnvelopeRepository,
     activeChatConnections: ActiveChatConnections,
+    messageNotifier: MessageNotifier,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -244,6 +251,22 @@ fun ChatScreen(
         retryPhase = RetryPhase.GAVE_UP
     }
 
+    // D-108: a chat that gave up (say, while one phone's Bluetooth was off) tries again by
+    // itself as soon as discovery hears the person from a new address, which is what a
+    // phone coming back looks like: its Bluetooth or Beacon restarted, or this phone's
+    // discovery did. Only a new address, not "still known", so a person who is here but
+    // can't be connected to doesn't start the loop over and over.
+    LaunchedEffect(peer.id, retryPhase) {
+        if (retryPhase != RetryPhase.GAVE_UP) return@LaunchedEffect
+        peerDiscovery.latestDeviceAddressByPeerId
+            .map { it[peer.id] }
+            .distinctUntilChanged()
+            .drop(1)
+            .filterNotNull()
+            .first()
+        retryRequest++
+    }
+
     DisposableEffect(peer.id) {
         onDispose {
             connection?.let { activeChatConnections.unregister(peer.id, it) }
@@ -254,6 +277,32 @@ fun ChatScreen(
     val messages by remember(conversationId) {
         conversationId?.let { messageRepository.observeForConversation(it) } ?: emptyFlow<List<Message>>()
     }.collectAsState(initial = emptyList())
+
+    // D-111: while this chat is actually on screen (open, and Beacon in the foreground),
+    // what arrives in it is seen: it's marked read, its notification is removed, and the
+    // notifier leaves new messages here alone. Not while Beacon is in the background with
+    // this chat open, or while the photo picker covers it.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val visibleConversationId = conversationId.takeIf { resumed }
+    DisposableEffect(visibleConversationId) {
+        messageNotifier.visibleConversationId = visibleConversationId
+        onDispose {
+            if (messageNotifier.visibleConversationId == visibleConversationId) messageNotifier.visibleConversationId = null
+        }
+    }
+    LaunchedEffect(visibleConversationId, messages) {
+        val id = visibleConversationId ?: return@LaunchedEffect
+        conversationRepository.markRead(id)
+        messageNotifier.cancel(id)
+    }
 
     // D-051: blank whenever this peer has no live RSSI, either they've never been
     // resolved directly (a conversation opened from ConversationsScreen with a mesh-only
@@ -268,10 +317,13 @@ fun ChatScreen(
     val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         val activeConversationId = conversationId ?: return@rememberLauncherForActivityResult
-        val activeConnection = connection ?: return@rememberLauncherForActivityResult
+        // D-110: picking works without a connection too. The photo is saved on the clock
+        // (SENDING) and goes when this chat next connects: resendFailedAttachments picks
+        // up waiting photos as well as failed ones.
+        val activeConnection = connection.takeIf { connectionState == ChatConnectionState.READY }
         scope.launch {
             val message = copyPickedFileAsAttachment(context, uri, activeConversationId, messageRepository)
-            if (message != null) activeConnection.sendAttachment(message)
+            if (message != null && activeConnection != null) activeConnection.sendAttachment(message)
         }
     }
     val wifiPermissionLauncher = rememberLauncherForActivityResult(
@@ -351,7 +403,8 @@ fun ChatScreen(
 
         MessageInput(
             textEnabled = connected || meshAvailable,
-            attachEnabled = connected,
+            // D-110: a photo can be picked at any time; without a connection it waits.
+            attachEnabled = conversationId != null,
             throughMesh = !connected && meshAvailable,
             onSend = { text ->
                 val activeConversationId = conversationId ?: return@MessageInput
@@ -636,7 +689,8 @@ private suspend fun resendFailedAttachments(
             delay(AttachmentResendPolicy.CHECK_INTERVAL_MS)
             continue
         }
-        val next = messageRepository.getFailedOutgoingAttachments(conversationId)
+        // D-110: waiting photos (picked with no connection) as well as failed ones.
+        val next = messageRepository.getUnsentOutgoingAttachments(conversationId)
             .firstOrNull { (triesById[it.id] ?: 0) < AttachmentResendPolicy.TRIES_PER_CONNECTION }
         if (next == null) {
             delay(AttachmentResendPolicy.CHECK_INTERVAL_MS)

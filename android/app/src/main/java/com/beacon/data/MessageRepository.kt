@@ -3,6 +3,8 @@ package com.beacon.data
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.map
 import java.io.File
 import java.util.UUID
@@ -15,6 +17,19 @@ class MessageRepository(
     private val identityRepository: IdentityRepository
 ) {
     private val cryptoService = CryptoService()
+
+    // D-111: every newly arrived incoming message, text or attachment offer, wherever it
+    // came from (a direct link either way, or the mesh). Duplicates aren't emitted, since
+    // they return before this. MessageNotifier collects it. A buffer, not suspension: a
+    // slow notifier must never hold up receiving; with nobody collecting, emits are dropped.
+    private val _incoming = MutableSharedFlow<Message>(extraBufferCapacity = 64)
+    val incoming: SharedFlow<Message> = _incoming
+
+    // D-111: unread incoming messages per conversation id; conversations with none are absent.
+    fun observeUnreadCounts(): Flow<Map<String, Int>> =
+        messageDao.observeUnreadCounts().map { counts -> counts.associate { it.conversationId to it.count } }
+
+    suspend fun getUnreadCount(conversationId: String): Int = messageDao.getUnreadCount(conversationId)
 
     fun observeForConversation(conversationId: String): Flow<List<Message>> =
         messageDao.observeForConversation(conversationId)
@@ -68,6 +83,7 @@ class MessageRepository(
         // already had.
         if (messageDao.insertIgnoreDuplicate(message) == -1L) return null
         conversationDao.touch(conversationId, now)
+        _incoming.tryEmit(message)
         return message
     }
 
@@ -141,6 +157,7 @@ class MessageRepository(
         )
         if (messageDao.insertIgnoreDuplicate(message) != -1L) {
             conversationDao.touch(conversationId, now)
+            _incoming.tryEmit(message)
             return message
         }
         // D-102: the same photo offered again (the sender resends one that failed). Keep
@@ -151,17 +168,18 @@ class MessageRepository(
 
     // D-102: this conversation's own attachments that failed to send and can still be
     // offered again, which needs the sender's copy of the file to still be on this phone.
-    suspend fun getFailedOutgoingAttachments(conversationId: String): List<Message> =
-        messageDao.getFailedOutgoingAttachments(conversationId).filter { message ->
+    // D-110: also those still waiting for their first try (picked with no connection).
+    suspend fun getUnsentOutgoingAttachments(conversationId: String): List<Message> =
+        messageDao.getUnsentOutgoingAttachments(conversationId).filter { message ->
             message.attachmentLocalPath?.let { File(it).isFile } == true
         }
 
     // D-102: back to Sending before the offer goes out again, so the bubble shows the
-    // clock instead of Failed while it tries.
+    // clock instead of Failed while it tries. D-110: one statement that leaves a
+    // Delivered row alone, since the copy passed in may be older than the row (D-107).
     suspend fun prepareAttachmentResend(message: Message): Message {
-        val updated = message.copy(status = MessageStatus.SENDING)
-        messageDao.update(updated)
-        return updated
+        messageDao.setStatusUnlessDelivered(message.id, MessageStatus.SENDING)
+        return messageDao.get(message.id) ?: message.copy(status = MessageStatus.SENDING)
     }
 
     suspend fun markAttachmentState(message: Message, state: AttachmentState): Message {
@@ -172,30 +190,28 @@ class MessageRepository(
 
     suspend fun markSent(message: Message): Message {
         // D-101: a write's completion and the peer's ack are handled in separate
-        // coroutines, and a message can now be resent while its ack is on the way, so the
-        // ack can win. Never turn a Delivered message back into one tick.
-        messageDao.get(message.id)?.let { current ->
-            if (current.status == MessageStatus.DELIVERED) return current
-        }
-        val updated = message.copy(status = MessageStatus.SENT)
-        messageDao.update(updated)
-        return updated
+        // coroutines, and a message can be resent while its ack is on the way, so the ack
+        // can win. Never turn a Delivered message back into one tick. D-107: checked in the
+        // UPDATE itself; a read first and a write after left a gap the ack could land in.
+        messageDao.setStatusUnlessDelivered(message.id, MessageStatus.SENT)
+        return messageDao.get(message.id) ?: message.copy(status = MessageStatus.SENT)
     }
 
     suspend fun markDelivered(message: Message): Message {
-        val updated = message.copy(status = MessageStatus.DELIVERED, deliveredAt = System.currentTimeMillis())
-        messageDao.update(updated)
+        val deliveredAt = System.currentTimeMillis()
+        messageDao.setDelivered(message.id, deliveredAt)
         // D-095: an outgoing message can be in the mesh and sent directly at the same time.
         // Once it's confirmed, this phone stops offering its own copy to others (the
         // envelope shares the message's id). Copies already handed on expire by D-033.
         if (message.direction == MessageDirection.OUTGOING) relayEnvelopeRepository.remove(message.id)
-        return updated
+        return messageDao.get(message.id) ?: message.copy(status = MessageStatus.DELIVERED, deliveredAt = deliveredAt)
     }
 
+    // D-107: a message the other phone already confirmed stays Delivered, even when a
+    // late failure for an earlier attempt (a resend whose link dropped) comes in after.
     suspend fun markFailed(message: Message): Message {
-        val updated = message.copy(status = MessageStatus.FAILED)
-        messageDao.update(updated)
-        return updated
+        messageDao.setStatusUnlessDelivered(message.id, MessageStatus.FAILED)
+        return messageDao.get(message.id) ?: message.copy(status = MessageStatus.FAILED)
     }
 
     // D-086: at startup, nothing can be mid-transfer, so any attachment still marked as on
@@ -239,17 +255,19 @@ class MessageRepository(
     // retries carry on alongside: whichever path arrives first delivers it, the receiver
     // ignores the second copy by id (insertIgnoreDuplicate), so only one ack comes back.
     suspend fun scheduleRetry(message: Message): Message {
+        // D-107: a failed resend of a message the other phone has since confirmed;
+        // nothing left to retry, and no mesh copy to make.
+        messageDao.get(message.id)?.let { if (it.status == MessageStatus.DELIVERED) return it }
         val newRetryCount = message.retryCount + 1
         if (newRetryCount > MAX_RETRY_COUNT) {
             return enterMesh(message) ?: markFailed(message)
         }
         val current = if (message.retryCount == 0) enterMesh(message) ?: message else message
-        val updated = current.copy(
-            retryCount = newRetryCount,
-            nextRetryAt = System.currentTimeMillis() + backoffDelayMillis(newRetryCount)
-        )
-        messageDao.update(updated)
-        return updated
+        val nextRetryAt = System.currentTimeMillis() + backoffDelayMillis(newRetryCount)
+        // D-107: only the schedule; writing back the whole copy could undo an ack that
+        // arrived since `message` was read.
+        messageDao.setRetrySchedule(message.id, newRetryCount, nextRetryAt)
+        return messageDao.get(message.id) ?: current.copy(retryCount = newRetryCount, nextRetryAt = nextRetryAt)
     }
 
     // D-095: a message written while the other person isn't connected goes straight into
