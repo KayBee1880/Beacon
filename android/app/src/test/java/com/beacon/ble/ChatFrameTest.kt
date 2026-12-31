@@ -90,6 +90,15 @@ class ChatFrameTest {
     }
 
     @Test
+    fun `the activity frame uses type 0x0B and round trips`() {
+        val payload = byteArrayOf(7, 8)
+        val frame = ChatFrame.EncryptedActivity(payload).encode()
+
+        assertEquals(0x0B.toByte(), frame[0])
+        assertEquals(payload.toList(), (ChatFrame.decode(frame) as ChatFrame.EncryptedActivity).payload.toList())
+    }
+
+    @Test
     fun `decode returns null for empty or unrecognized bytes`() {
         assertNull(ChatFrame.decode(ByteArray(0)))
         assertNull(ChatFrame.decode(byteArrayOf(0x7f)))

@@ -94,6 +94,7 @@ class MainActivity : ComponentActivity() {
             val themeChoice by app.themeSettings.choice.collectAsState()
             val backgroundListening by app.backgroundListeningSettings.enabled.collectAsState()
             val saveToGallery by app.gallerySettings.enabled.collectAsState()
+            val shareTyping by app.typingSettings.enabled.collectAsState()
             val contactLink by incomingContactLink.collectAsState()
             val openPeerId by incomingOpenPeerId.collectAsState()
             BeaconTheme(choice = themeChoice) {
@@ -113,6 +114,8 @@ class MainActivity : ComponentActivity() {
                         onThemeChoice = app.themeSettings::set,
                         saveToGallery = saveToGallery,
                         onSaveToGallery = app.gallerySettings::set,
+                        shareTyping = shareTyping,
+                        onShareTyping = app.typingSettings::set,
                         backgroundListening = backgroundListening,
                         onBackgroundListening = { on ->
                             app.backgroundListeningSettings.set(on)
@@ -170,6 +173,8 @@ private fun BeaconApp(
     onThemeChoice: (ThemeChoice) -> Unit,
     saveToGallery: Boolean,
     onSaveToGallery: (Boolean) -> Unit,
+    shareTyping: Boolean,
+    onShareTyping: (Boolean) -> Unit,
     backgroundListening: Boolean,
     onBackgroundListening: (Boolean) -> Unit,
     incomingContactLink: String?,
@@ -317,6 +322,7 @@ private fun BeaconApp(
             activeChatConnections = activeChatConnections,
             messageNotifier = messageNotifier,
             gallerySaver = gallerySaver,
+            shareTyping = shareTyping,
             onBack = { selectedPeer = null }
         )
         return
@@ -370,6 +376,8 @@ private fun BeaconApp(
                     onBackgroundListening = onBackgroundListening,
                     saveToGallery = saveToGallery,
                     onSaveToGallery = onSaveToGallery,
+                    shareTyping = shareTyping,
+                    onShareTyping = onShareTyping,
                     onShareContact = { showShareContact = true },
                     onDiagnostics = { showDiagnostics = true }
                 )

@@ -56,6 +56,8 @@ fun ProfileScreen(
     onBackgroundListening: (Boolean) -> Unit,
     saveToGallery: Boolean,
     onSaveToGallery: (Boolean) -> Unit,
+    shareTyping: Boolean,
+    onShareTyping: (Boolean) -> Unit,
     onShareContact: () -> Unit,
     onDiagnostics: () -> Unit
 ) {
@@ -132,6 +134,15 @@ fun ProfileScreen(
                 checked = saveToGallery && GallerySaver.isSupported,
                 onCheckedChange = onSaveToGallery,
                 enabled = GallerySaver.isSupported
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 70.dp))
+            // D-118: covers recording a voice message as well as typing.
+            SwitchRow(
+                icon = BeaconIcons.Chats,
+                title = stringResource(R.string.profile_typing_switch_title),
+                body = stringResource(if (shareTyping) R.string.profile_typing_on_body else R.string.profile_typing_off_body),
+                checked = shareTyping,
+                onCheckedChange = onShareTyping
             )
         }
 

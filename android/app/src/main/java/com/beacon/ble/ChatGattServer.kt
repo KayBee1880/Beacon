@@ -44,7 +44,9 @@ class ChatGattServer(
     // the BLE address it was seen at; see HandshakeIdentity.
     private val resolvedIdentityPublicKeys: () -> Collection<String>,
     private val scope: CoroutineScope,
-    private val sendToDevice: (device: BluetoothDevice, bytes: ByteArray) -> Unit
+    private val sendToDevice: (device: BluetoothDevice, bytes: ByteArray) -> Unit,
+    // D-118: where "typing…" and "recording audio…" from connected phones go.
+    private val peerActivity: PeerActivityTracker = PeerActivity.tracker
 ) {
     private val cryptoService = CryptoService()
 
@@ -90,13 +92,15 @@ class ChatGattServer(
             is ChatFrame.EncryptedAttachmentResponse -> BeaconLog.w(TAG, "Unexpected attachment response on an incoming connection")
             is ChatFrame.EncryptedVoiceNoteStart -> handleVoiceNoteStart(device, frame)
             is ChatFrame.EncryptedVoiceNotePart -> handleVoiceNotePart(device, frame)
+            is ChatFrame.EncryptedActivity -> handleActivity(device, frame)
             null -> BeaconLog.w(TAG, "Unrecognized or malformed frame from ${device.address}")
         }
         return true
     }
 
     fun onDeviceDisconnected(device: BluetoothDevice) {
-        sessionsByDeviceAddress.remove(device.address)
+        // D-118: someone no longer connected can't be typing to us.
+        sessionsByDeviceAddress.remove(device.address)?.let { peerActivity.clear(it.peerPublicKey) }
         // D-116: a note cut off part way says Failed; the sender sends it again later.
         val receipt = voiceNotesByDeviceAddress.remove(device.address) ?: return
         val unfinished = synchronized(receipt) {
@@ -159,6 +163,8 @@ class ChatGattServer(
         }
         val plaintext = decryptOrNull(session.sessionKey, frame.payload) ?: return
         val (messageId, content) = ChatMessagePlaintext.decodeMessage(plaintext)
+        // D-118: the message they were typing is here.
+        peerActivity.clear(session.peerPublicKey)
 
         scope.launch {
             val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
@@ -256,6 +262,17 @@ class ChatGattServer(
         }
     }
 
+    // D-118: the other phone says its person is typing or recording to us, or stopped.
+    private fun handleActivity(device: BluetoothDevice, frame: ChatFrame.EncryptedActivity) {
+        val session = sessionsByDeviceAddress[device.address] ?: return
+        val plaintext = decryptOrNull(session.sessionKey, frame.payload) ?: return
+        val update = ChatActivityPlaintext.decode(plaintext) ?: run {
+            BeaconLog.w(TAG, "Malformed activity frame from ${device.address}")
+            return
+        }
+        peerActivity.report(session.peerPublicKey, update.activity)
+    }
+
     // D-116: the start of a voice note. Its row appears at once, saying Receiving, the same
     // as an attachment offer's (no new columns: the attachment ones describe it).
     private fun handleVoiceNoteStart(device: BluetoothDevice, frame: ChatFrame.EncryptedVoiceNoteStart) {
@@ -265,6 +282,8 @@ class ChatGattServer(
             BeaconLog.w(TAG, "Malformed voice note start from ${device.address}")
             return
         }
+        // D-118: the recording is over; the note itself is on its way.
+        peerActivity.clear(session.peerPublicKey)
         val receipt = voiceNotesByDeviceAddress.getOrPut(device.address) { VoiceNoteReceipt() }
         synchronized(receipt) {
             // A new start while another note was coming means the other was given up on.

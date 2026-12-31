@@ -89,6 +89,9 @@ private sealed class PendingWrite {
     // D-116: a voice note's start or part frame. The sender waits on `written` before
     // queueing the next part, so other frames can go in between.
     data class VoiceNoteFrame(val bytes: ByteArray, val written: CompletableDeferred<Boolean>) : PendingWrite()
+    // D-118: "typing…" or "recording audio…", or that it stopped. Nothing to track: a
+    // lost one is put right by the next, or by the receiver's expiry.
+    data class Activity(val bytes: ByteArray) : PendingWrite()
 }
 
 /**
@@ -319,6 +322,14 @@ class ChatConnection(
         }
     }
 
+    // D-118: tells the other phone you're typing or recording (null: stopped). Only over a
+    // live link; with none it's simply not said. OutgoingActivity decides when.
+    fun sendActivity(activity: ChatActivity?) {
+        val key = sessionKey ?: return
+        val payload = cryptoService.encrypt(key, ChatActivityPlaintext.encode(activity))
+        enqueueWrite(PendingWrite.Activity(ChatFrame.EncryptedActivity(payload).encode()))
+    }
+
     // D-116: the start frame, then each 16 KB part, each queued once the one before it has
     // been written. One tick once the last part is written, two once the other phone acks
     // the whole, hash-checked note. A link that ends part way leaves it Failed, and the
@@ -476,6 +487,7 @@ class ChatConnection(
             is PendingWrite.Relay -> next.bytes
             is PendingWrite.AttachmentOfferWrite -> next.bytes
             is PendingWrite.VoiceNoteFrame -> next.bytes
+            is PendingWrite.Activity -> next.bytes
         }
         inFlightChunks.clear()
         inFlightChunks.addAll(FrameChunks.split(bytes, maxValueBytes))
@@ -690,6 +702,8 @@ class ChatConnection(
                 // Voice notes go the same one way as attachment offers (D-116).
                 is ChatFrame.EncryptedVoiceNoteStart, is ChatFrame.EncryptedVoiceNotePart ->
                     BeaconLog.w(TAG, "Unexpected voice note frame on an outgoing connection")
+                // D-118: the other phone tells this one over its own link to us, not this one.
+                is ChatFrame.EncryptedActivity -> BeaconLog.w(TAG, "Unexpected activity frame on an outgoing connection")
                 null -> BeaconLog.w(TAG, "Unrecognized or malformed frame from peer")
             }
         }

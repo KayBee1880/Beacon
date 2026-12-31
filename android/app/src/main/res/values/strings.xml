@@ -49,6 +49,11 @@
     <string name="chat_status_retrying">Trying again…</string>
     <string name="chat_status_with_signal">%1$s · %2$s</string>
     <string name="chat_status_mesh">Out of range · messages go through the mesh</string>
+    <!-- D-118: under their name in the chat, and in the chat list, while they do it. -->
+    <string name="chat_status_typing">typing…</string>
+    <string name="chat_status_recording">recording audio…</string>
+    <string name="chat_activity_typing_description">%1$s is typing</string>
+    <string name="chat_activity_recording_description">%1$s is recording a voice message</string>
     <string name="chat_retry_button">Retry</string>
     <string name="chat_message_copied">Message copied</string>
     <string name="chat_message_clip_label">Beacon message</string>
@@ -71,6 +76,10 @@
     <string name="voice_play_description">Play voice message</string>
     <string name="voice_pause_description">Pause voice message</string>
     <string name="voice_note_label">Voice message</string>
+    <!-- D-118: the You tab switch. -->
+    <string name="profile_typing_switch_title">Show when you\'re typing</string>
+    <string name="profile_typing_on_body">The person you\'re chatting with sees when you\'re typing or recording a voice message, while you\'re connected.</string>
+    <string name="profile_typing_off_body">Nobody sees when you\'re typing or recording. You still see when others are.</string>
     <string name="chat_empty_greeting">No messages yet. Say hi to %1$s.</string>
     <string name="chat_encryption_notice">End-to-end encrypted. Phone to phone, no internet.</string>
 

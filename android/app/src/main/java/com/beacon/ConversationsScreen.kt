@@ -73,6 +73,8 @@ import com.beacon.ui.TabHeader
 import com.beacon.ui.Tag
 import com.beacon.ui.formatListTime
 import com.beacon.voice.isVoiceNote
+import com.beacon.ble.ChatActivity
+import com.beacon.ble.PeerActivity
 import kotlinx.coroutines.flow.combine
 
 private data class ChatRowState(
@@ -104,6 +106,8 @@ fun ConversationsScreen(
     onPeerSelected: (Peer) -> Unit,
     onAddContact: () -> Unit
 ) {
+    // D-118: who is typing or recording to this phone right now.
+    val activityByPeer by PeerActivity.tracker.activity.collectAsState()
     val aroundYou by remember(peerRepository, peerDiscovery) {
         combine(peerRepository.observeAll(), peerDiscovery.rssiByPeerId) { peers, rssiByPeerId ->
             val now = System.currentTimeMillis()
@@ -193,7 +197,12 @@ fun ConversationsScreen(
             }
         } else {
             items(visibleRows, key = { it.conversation.id }) { row ->
-                ChatRow(row, unread = unreadByConversation[row.conversation.id] ?: 0, onClick = { onPeerSelected(row.peer) })
+                ChatRow(
+                    row,
+                    unread = unreadByConversation[row.conversation.id] ?: 0,
+                    activity = activityByPeer[row.peer.id],
+                    onClick = { onPeerSelected(row.peer) }
+                )
             }
         }
     }
@@ -297,7 +306,7 @@ private fun LookingForPeople() {
 }
 
 @Composable
-private fun ChatRow(row: ChatRowState, unread: Int, onClick: () -> Unit) {
+private fun ChatRow(row: ChatRowState, unread: Int, activity: ChatActivity?, onClick: () -> Unit) {
     val context = LocalContext.current
     val inRange = row.reachability == PeerReachability.DIRECT
     Row(
@@ -339,7 +348,17 @@ private fun ChatRow(row: ChatRowState, unread: Int, onClick: () -> Unit) {
                     Spacer(Modifier.width(6.dp))
                 }
                 Box(modifier = Modifier.weight(1f)) {
-                    PreviewLine(row.latest, unread = unread > 0)
+                    // D-118: while they're typing or recording, that replaces the preview.
+                    if (activity != null) {
+                        Text(
+                            activityStatusText(activity),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1
+                        )
+                    } else {
+                        PreviewLine(row.latest, unread = unread > 0)
+                    }
                 }
                 if (unread > 0) {
                     Spacer(Modifier.width(8.dp))

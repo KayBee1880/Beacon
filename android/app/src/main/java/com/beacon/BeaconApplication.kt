@@ -63,6 +63,10 @@ class BeaconApplication : Application() {
     lateinit var gallerySaver: GallerySaver
         private set
 
+    // D-118: whether this phone says when you're typing or recording.
+    lateinit var typingSettings: TypingSettings
+        private set
+
     // D-111: notifications for new messages, for as long as the process runs.
     lateinit var messageNotifier: MessageNotifier
         private set
@@ -74,6 +78,7 @@ class BeaconApplication : Application() {
         themeSettings = ThemeSettings(this)
         backgroundListeningSettings = BackgroundListeningSettings(this)
         gallerySettings = GallerySettings(this)
+        typingSettings = TypingSettings(this)
         database = BeaconDatabase.build(this)
         identityRepository = IdentityRepository(database.identityDao())
         peerRepository = PeerRepository(database.peerDao())

@@ -14,11 +14,13 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -112,7 +114,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.beacon.ble.ActiveChatConnections
 import com.beacon.ble.ChatConnection
+import com.beacon.ble.ChatActivity
 import com.beacon.ble.ChatConnectionState
+import com.beacon.ble.PeerActivity
 import com.beacon.ble.PeerDiscovery
 import com.beacon.ble.sha256
 import com.beacon.contact.ContactCardCodec
@@ -179,6 +183,8 @@ fun ChatScreen(
     activeChatConnections: ActiveChatConnections,
     messageNotifier: MessageNotifier,
     gallerySaver: GallerySaver,
+    // D-118: whether to tell the other phone when you're typing or recording.
+    shareTyping: Boolean,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -376,6 +382,23 @@ fun ChatScreen(
         if (results.values.all { it }) filePickerLauncher.launch(arrayOf("*/*"))
     }
 
+    // D-118: "typing…" and "recording audio…". Yours go to the other phone over the live
+    // link only, never through the mesh, and only with the You tab switch on; theirs
+    // arrive at this phone's GATT server and are read from PeerActivity.
+    val currentShareTyping by rememberUpdatedState(shareTyping)
+    val outgoingActivity = remember(peer.id) {
+        OutgoingActivity(scope, now = SystemClock::elapsedRealtime) { activity ->
+            if (currentShareTyping || activity == null) {
+                connection.takeIf { connectionState == ChatConnectionState.READY }?.sendActivity(activity)
+            }
+        }
+    }
+    DisposableEffect(peer.id) { onDispose { outgoingActivity.stop() } }
+    LaunchedEffect(resumed) { if (!resumed) outgoingActivity.stop() }
+    val peerActivity by remember(peer.id) {
+        PeerActivity.tracker.activity.map { it[peer.id] }.distinctUntilChanged()
+    }.collectAsState(initial = null)
+
     // D-115: voice notes. One recorder and one player for this chat; both stop when it
     // closes. The recording goes straight into the file it's sent from, named by the id
     // its message will have, like a picked photo's copy (docs/08 §9).
@@ -400,6 +423,7 @@ fun ChatScreen(
     fun finishRecording() {
         if (recordingMode.value == RecordingMode.NONE) return
         recordingMode.value = RecordingMode.NONE
+        outgoingActivity.stop()
         val messageId = recordingId ?: return
         recordingId = null
         val file = voiceNoteFile(context, messageId)
@@ -427,6 +451,7 @@ fun ChatScreen(
     fun cancelRecording() {
         if (recordingMode.value == RecordingMode.NONE) return
         recordingMode.value = RecordingMode.NONE
+        outgoingActivity.stop()
         recordingId = null
         voiceRecorder.cancel()
     }
@@ -448,6 +473,7 @@ fun ChatScreen(
         recordingId = messageId
         recordingElapsedMs = 0L
         recordingMode.value = if (locked) RecordingMode.LOCKED else RecordingMode.HOLDING
+        outgoingActivity.recording()
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         return true
     }
@@ -505,16 +531,30 @@ fun ChatScreen(
         }
     }
 
+    // D-118: when their typing bubble appears and you're already at the newest message,
+    // bring it into view; if you've scrolled up to read, leave you there.
+    LaunchedEffect(peerActivity != null) {
+        if (peerActivity == null) return@LaunchedEffect
+        val layout = listState.layoutInfo
+        val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
+        if (lastVisible >= layout.totalItemsCount - 2) listState.animateScrollToItem(layout.totalItemsCount - 1)
+    }
+
+    val currentPeerActivity = peerActivity
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant)) {
         ChatHeader(
             peer = peer,
             ring = ring,
-            statusText = if (outOfRange && meshAvailable) {
-                stringResource(R.string.chat_status_mesh)
-            } else {
-                chatStatusText(connectionState, retryPhase, signal)
+            statusText = when {
+                currentPeerActivity != null -> activityStatusText(currentPeerActivity)
+                outOfRange && meshAvailable -> stringResource(R.string.chat_status_mesh)
+                else -> chatStatusText(connectionState, retryPhase, signal)
             },
-            statusColor = if (outOfRange && meshAvailable) BeaconColors.Faint else chatStatusColor(connectionState, retryPhase),
+            statusColor = when {
+                currentPeerActivity != null -> MaterialTheme.colorScheme.primary
+                outOfRange && meshAvailable -> BeaconColors.Faint
+                else -> chatStatusColor(connectionState, retryPhase)
+            },
             showRetry = retryPhase == RetryPhase.GAVE_UP,
             onRetry = { retryRequest++ },
             onBack = onBack
@@ -543,6 +583,10 @@ fun ChatScreen(
                     is ChatItem.Bubble -> MessageRow(item.message, item.startsRun, saveToGallery, voicePlayer)
                 }
             }
+            // D-118: three dots (or a mic) in a bubble of theirs, as other messengers show.
+            currentPeerActivity?.let { activity ->
+                item(key = "peer-activity") { ActivityBubble(activity, peer.displayName) }
+            }
         }
 
         MessageInput(
@@ -559,7 +603,9 @@ fun ChatScreen(
             onRecordLock = { if (recordingMode.value == RecordingMode.HOLDING) recordingMode.value = RecordingMode.LOCKED },
             onRecordFinish = { finishRecording() },
             onRecordCancel = { cancelRecording() },
+            onTextChanged = { text -> if (text.isBlank()) outgoingActivity.stop() else outgoingActivity.typing() },
             onSend = { text ->
+                outgoingActivity.stop()
                 val activeConversationId = conversationId ?: return@MessageInput
                 val activeConnection = connection
                 scope.launch {
@@ -1271,6 +1317,64 @@ private fun VoiceNoteBubble(message: Message, maxWidth: Dp, player: VoiceNotePla
 private const val VOICE_PROGRESS_TICK_MS = 50L
 
 @Composable
+internal fun activityStatusText(activity: ChatActivity): String = stringResource(
+    when (activity) {
+        ChatActivity.TYPING -> R.string.chat_status_typing
+        ChatActivity.RECORDING -> R.string.chat_status_recording
+    }
+)
+
+// D-118: their bubble at the bottom of the chat while they type (three dots rising in
+// turn) or record (a mic, then the dots).
+@Composable
+private fun ActivityBubble(activity: ChatActivity, name: String) {
+    val colors = MaterialTheme.colorScheme
+    val description = stringResource(
+        if (activity == ChatActivity.TYPING) R.string.chat_activity_typing_description else R.string.chat_activity_recording_description,
+        name
+    )
+    val phase by rememberInfiniteTransition(label = "activityDots").animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(ACTIVITY_DOTS_CYCLE_MS, easing = LinearEasing)),
+        label = "activityDotsPhase"
+    )
+    Row(modifier = Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.Start) {
+        Row(
+            modifier = Modifier
+                .clip(IncomingBubbleShape)
+                .background(colors.surface)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .semantics { contentDescription = description },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (activity == ChatActivity.RECORDING) {
+                Icon(BeaconIcons.Mic, contentDescription = null, tint = colors.primary, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            repeat(3) { index ->
+                // Each dot peaks a third of a cycle after the one before.
+                val wave = ((phase - index / 3f) % 1f + 1f) % 1f
+                val lift = if (wave < 0.5f) wave * 2f else (1f - wave) * 2f
+                Box(
+                    Modifier
+                        .padding(horizontal = 2.5.dp)
+                        .size(7.dp)
+                        .graphicsLayer {
+                            translationY = -lift * 4.dp.toPx()
+                            alpha = 0.35f + 0.65f * lift
+                        }
+                        .clip(CircleShape)
+                        .background(colors.onSurfaceVariant)
+                )
+            }
+        }
+    }
+}
+
+private const val ACTIVITY_DOTS_CYCLE_MS = 1200
+
+@Composable
 private fun AttachmentName(message: Message, color: Color) {
     Text(
         message.attachmentFileName ?: stringResource(R.string.chats_preview_file),
@@ -1393,6 +1497,7 @@ private fun MessageInput(
     onRecordLock: () -> Unit,
     onRecordFinish: () -> Unit,
     onRecordCancel: () -> Unit,
+    onTextChanged: (String) -> Unit,
     onSend: (String) -> Unit,
     onAttach: () -> Unit
 ) {
@@ -1429,7 +1534,10 @@ private fun MessageInput(
                 }
                 TextField(
                     value = text,
-                    onValueChange = { text = it },
+                    onValueChange = {
+                        text = it
+                        onTextChanged(it)
+                    },
                     enabled = enabled,
                     placeholder = {
                         Text(

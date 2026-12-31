@@ -105,7 +105,25 @@ The audio is encrypted on the wire like everything else, and checked by hash on 
 - **Hold to record, or tap to start and tap to send?** Hold to record, slide left to cancel, and slide up to lock for long notes.
 - **Should a note that has waited a long time expire?** No; it goes whenever the chat next connects.
 
-## 10. Files
+## 10. Added after: typing and recording indicators (D-118)
+
+Once voice notes worked, the person can also see when the other is typing or recording, as in WhatsApp and Snapchat:
+
+- **Under their name** in the chat, "typing…" or "recording audio…" in the accent color; **a bubble of theirs** at the bottom of the chat with three dots rising in turn (and a mic while recording); and **in the chat list**, in place of the preview line.
+- **Over the live link only,** as a new one byte activity frame (0x0B). Never through the mesh: it would arrive long after it meant anything.
+- **Few writes:** typing is sent when it starts and at most every 3 seconds while keys keep coming, then "stopped" after 5 seconds without a key or when the message is sent. Recording is sent every 3 seconds until it ends. The receiving phone drops an indicator after 6 seconds without news, and at once when the message or voice note arrives or the link ends.
+- **A switch on the You tab,** "Show when you're typing", on by default. Off, you still see others.
+
+**On two phones:**
+1. Type on one phone with the chat open on both: "typing…" and the dots appear on the other within a second or so, and go about 5 seconds after you stop, or as soon as you send.
+2. Hold the mic: "recording audio…" with the mic in the bubble. It goes when the note is sent or cancelled.
+3. With the other phone on the Chats tab, the chat's row says "typing…".
+4. Turn the switch off and type: nothing shows on the other phone.
+5. Turn Bluetooth off on the typing phone mid word: the indicator goes within 6 seconds.
+
+**Files:** `ble/PeerActivity.kt` (the frame's plaintext and `PeerActivityTracker`), `OutgoingActivity.kt`, `TypingSettings.kt`, the activity frame in `ChatFrame.kt`, `ChatConnection.sendActivity`, `ChatGattServer.handleActivity`, and the screens.
+
+## 11. Files
 
 - `voice/VoiceNotes.kt`: the limits and the voice note test.
 - `voice/VoiceRecorder.kt`, `voice/VoiceNotePlayer.kt`: recording and playback.
