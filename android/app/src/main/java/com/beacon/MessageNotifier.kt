@@ -11,6 +11,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.beacon.voice.isVoiceNote
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Message
 import com.beacon.data.MessageRepository
@@ -78,6 +79,7 @@ class MessageNotifier(
         val body = when {
             message.attachmentState == null -> message.content
             message.attachmentMimeType?.startsWith("image/") == true -> appContext.getString(R.string.notification_photo)
+            message.isVoiceNote() -> appContext.getString(R.string.notification_voice_note)
             else -> message.attachmentFileName ?: appContext.getString(R.string.notification_file)
         }
 

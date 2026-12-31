@@ -39,6 +39,7 @@
     <string name="chats_preview_empty">No messages yet</string>
     <string name="chats_preview_photo">Photo</string>
     <string name="chats_preview_file">File</string>
+    <string name="chats_preview_voice_note">Voice message</string>
 
     <string name="chat_status_connecting">Connecting…</string>
     <string name="chat_status_handshaking">Verifying peer…</string>
@@ -56,6 +57,20 @@
     <string name="chat_message_hint_mesh">Message, sent through the mesh</string>
     <string name="chat_send_button">Send</string>
     <string name="chat_attach_description">Attach a photo or file</string>
+    <!-- D-115: voice notes. -->
+    <string name="voice_record_description">Voice message. Hold to record, let go to send</string>
+    <string name="voice_record_action">Start recording</string>
+    <string name="voice_send_action">Send voice message</string>
+    <string name="voice_cancel_description">Delete recording</string>
+    <string name="voice_slide_to_cancel">Slide to cancel</string>
+    <string name="voice_recording">Recording</string>
+    <string name="voice_lock_hint">Slide up to keep recording</string>
+    <string name="voice_too_short">Hold to record, let go to send</string>
+    <string name="voice_mic_refused">Beacon needs the microphone for voice messages. You can allow it in Settings, under Apps, Beacon, Permissions.</string>
+    <string name="voice_mic_unavailable">The microphone is in use by another app</string>
+    <string name="voice_play_description">Play voice message</string>
+    <string name="voice_pause_description">Pause voice message</string>
+    <string name="voice_note_label">Voice message</string>
     <string name="chat_empty_greeting">No messages yet. Say hi to %1$s.</string>
     <string name="chat_encryption_notice">End-to-end encrypted. Phone to phone, no internet.</string>
 
@@ -180,6 +195,7 @@
     <string name="background_notification_title">Beacon is listening</string>
     <string name="background_notification_text">Messages reach you and pass through to others nearby, even with Beacon closed.</string>
     <string name="notification_file">File</string>
+    <string name="notification_voice_note">Voice message</string>
     <plurals name="notification_unread">
         <item quantity="one">%d new message</item>
         <item quantity="other">%d new messages</item>

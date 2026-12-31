@@ -1,11 +1,13 @@
 package com.beacon
 
+import android.Manifest
 import android.bluetooth.BluetoothManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -17,11 +19,19 @@ import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +42,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,15 +65,20 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -71,11 +87,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -86,7 +104,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -94,6 +114,7 @@ import com.beacon.ble.ActiveChatConnections
 import com.beacon.ble.ChatConnection
 import com.beacon.ble.ChatConnectionState
 import com.beacon.ble.PeerDiscovery
+import com.beacon.ble.sha256
 import com.beacon.contact.ContactCardCodec
 import com.beacon.data.AttachmentState
 import com.beacon.data.ConversationRepository
@@ -114,6 +135,10 @@ import com.beacon.ui.formatDayLabel
 import com.beacon.ui.formatTime
 import com.beacon.ui.localDateOf
 import com.beacon.wifidirect.WifiDirectPermissions
+import com.beacon.voice.VoiceNotePlayer
+import com.beacon.voice.VoiceNotes
+import com.beacon.voice.VoiceRecorder
+import com.beacon.voice.isVoiceNote
 import com.beacon.wifidirect.WifiDirectTransferGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -131,8 +156,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 // Journey 3's chat screen, opened by tapping a peer on the Chats tab (D-088). Owns exactly
@@ -347,6 +376,106 @@ fun ChatScreen(
         if (results.values.all { it }) filePickerLauncher.launch(arrayOf("*/*"))
     }
 
+    // D-115: voice notes. One recorder and one player for this chat; both stop when it
+    // closes. The recording goes straight into the file it's sent from, named by the id
+    // its message will have, like a picked photo's copy (docs/08 §9).
+    val haptics = LocalHapticFeedback.current
+    val voiceRecorder = remember { VoiceRecorder(context.applicationContext) }
+    val voicePlayer = remember { VoiceNotePlayer() }
+    val recordingMode = remember { mutableStateOf(RecordingMode.NONE) }
+    var recordingId by remember { mutableStateOf<String?>(null) }
+    var recordingElapsedMs by remember { mutableLongStateOf(0L) }
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceRecorder.cancel()
+            voicePlayer.release()
+        }
+    }
+    // Asked for the first time the mic is held, the same on demand way Add contact asks
+    // for the camera. The press that asks doesn't record; the next one does.
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(context, R.string.voice_mic_refused, Toast.LENGTH_LONG).show()
+    }
+
+    fun finishRecording() {
+        if (recordingMode.value == RecordingMode.NONE) return
+        recordingMode.value = RecordingMode.NONE
+        val messageId = recordingId ?: return
+        recordingId = null
+        val file = voiceNoteFile(context, messageId)
+        val mimeType = voiceRecorder.mimeType
+        val durationMs = voiceRecorder.finish()
+        // D-115: a press too short to be a note is almost always a mistaken tap.
+        if (durationMs == null || durationMs < VoiceNotes.MIN_DURATION_MS) {
+            file.delete()
+            Toast.makeText(context, R.string.voice_too_short, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val activeConversationId = conversationId ?: run {
+            file.delete()
+            return
+        }
+        // D-110's rule for photos: with no connection the note waits on the clock, and
+        // resendFailedAttachments sends it when this chat next connects.
+        val activeConnection = connection.takeIf { connectionState == ChatConnectionState.READY }
+        scope.launch {
+            val message = saveRecordedVoiceNote(messageId, file, mimeType, activeConversationId, messageRepository)
+            if (message != null && activeConnection != null) activeConnection.sendAttachment(message)
+        }
+    }
+
+    fun cancelRecording() {
+        if (recordingMode.value == RecordingMode.NONE) return
+        recordingMode.value = RecordingMode.NONE
+        recordingId = null
+        voiceRecorder.cancel()
+    }
+
+    // True once recording has started. locked: from TalkBack's tap, which can't hold.
+    fun startRecording(locked: Boolean): Boolean {
+        if (recordingMode.value != RecordingMode.NONE || conversationId == null) return false
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return false
+        }
+        voicePlayer.stop()
+        val messageId = UUID.randomUUID().toString()
+        // The recorder's own caps are a backstop behind the timer below.
+        if (!voiceRecorder.start(voiceNoteFile(context, messageId), onLimitReached = { finishRecording() })) {
+            Toast.makeText(context, R.string.voice_mic_unavailable, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        recordingId = messageId
+        recordingElapsedMs = 0L
+        recordingMode.value = if (locked) RecordingMode.LOCKED else RecordingMode.HOLDING
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        return true
+    }
+
+    // The timer, and D-115's 60 second limit: the note stops and is sent.
+    val isRecording = recordingMode.value != RecordingMode.NONE
+    LaunchedEffect(isRecording) {
+        while (recordingMode.value != RecordingMode.NONE) {
+            recordingElapsedMs = voiceRecorder.elapsedMs()
+            if (recordingElapsedMs >= VoiceNotes.MAX_DURATION_MS) {
+                finishRecording()
+                break
+            }
+            delay(RECORDING_TICK_MS)
+        }
+    }
+    // Leaving Beacon mid-recording: Android cuts the microphone off for an app in the
+    // background. A held note is dropped, since the finger that held it is gone; a
+    // locked one is sent with what it has.
+    LaunchedEffect(resumed) {
+        if (resumed) return@LaunchedEffect
+        when (recordingMode.value) {
+            RecordingMode.HOLDING -> cancelRecording()
+            RecordingMode.LOCKED -> finishRecording()
+            RecordingMode.NONE -> Unit
+        }
+    }
+
     // D-088: whether this peer has a live Bluetooth link right now, the same test the
     // signal line below already uses; drives the header avatar's ring.
     val ring = if (signal != null) AvatarRing.IN_RANGE else AvatarRing.NONE
@@ -411,7 +540,7 @@ fun ChatScreen(
             items(chatItems, key = { it.key }) { item ->
                 when (item) {
                     is ChatItem.Day -> DayChip(item.date)
-                    is ChatItem.Bubble -> MessageRow(item.message, item.startsRun, saveToGallery)
+                    is ChatItem.Bubble -> MessageRow(item.message, item.startsRun, saveToGallery, voicePlayer)
                 }
             }
         }
@@ -421,6 +550,15 @@ fun ChatScreen(
             // D-110: a photo can be picked at any time; without a connection it waits.
             attachEnabled = conversationId != null,
             throughMesh = !connected && meshAvailable,
+            // D-115: like a photo, a voice note can be recorded at any time.
+            voiceEnabled = conversationId != null,
+            recording = recordingMode.value,
+            currentRecording = { recordingMode.value },
+            recordingElapsedMs = recordingElapsedMs,
+            onRecordStart = { locked -> startRecording(locked) },
+            onRecordLock = { if (recordingMode.value == RecordingMode.HOLDING) recordingMode.value = RecordingMode.LOCKED },
+            onRecordFinish = { finishRecording() },
+            onRecordCancel = { cancelRecording() },
             onSend = { text ->
                 val activeConversationId = conversationId ?: return@MessageInput
                 val activeConnection = connection
@@ -653,6 +791,51 @@ private fun queryDisplayName(context: Context, uri: Uri): String? =
         if (nameColumn >= 0 && cursor.moveToFirst()) cursor.getString(nameColumn) else null
     }
 
+// D-115: where a voice note is recorded to, and later sent from or played from: the same
+// folder and naming as every other attachment.
+private fun voiceNoteFile(context: Context, messageId: String): File = File(context.filesDir, "attachments/$messageId")
+
+// D-115: the finished recording becomes an outgoing attachment row, Sending until it goes.
+// Null (and the file gone) if it came out over the receiver's size limit, which the
+// recorder's own cap should never let happen.
+private suspend fun saveRecordedVoiceNote(
+    messageId: String,
+    file: File,
+    mimeType: String,
+    conversationId: String,
+    messageRepository: MessageRepository
+): Message? {
+    val bytes = withContext(Dispatchers.IO) { file.takeIf { it.isFile }?.readBytes() } ?: return null
+    if (bytes.isEmpty() || bytes.size > VoiceNotes.MAX_BYTES) {
+        withContext(Dispatchers.IO) { file.delete() }
+        return null
+    }
+    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    return messageRepository.createOutgoingAttachment(
+        messageId = messageId,
+        conversationId = conversationId,
+        fileName = VoiceNotes.fileName(stamp, mimeType),
+        mimeType = mimeType,
+        sizeBytes = bytes.size.toLong(),
+        contentHash = sha256(bytes),
+        localPath = file.absolutePath
+    )
+}
+
+// D-115: where a recording stands. HOLDING: the finger is on the mic, letting go sends.
+// LOCKED: slid up, so it carries on hands free until Send or the bin is tapped.
+private enum class RecordingMode { NONE, HOLDING, LOCKED }
+
+private const val RECORDING_TICK_MS = 100L
+private val VOICE_CANCEL_SLIDE = 110.dp
+private val VOICE_LOCK_SLIDE = 80.dp
+
+// "0:07", "1:00".
+private fun formatVoiceDuration(ms: Long): String {
+    val seconds = (ms / 1000).coerceAtLeast(0)
+    return String.format(Locale.US, "%d:%02d", seconds / 60, seconds % 60)
+}
+
 // Same three string resources the Chats tab's Around you row uses for the exact
 // same buckets (D-051): a live signal reading means the same thing wherever it's shown.
 @Composable
@@ -698,15 +881,15 @@ private suspend fun resendFailedAttachments(
 ) {
     val triesById = HashMap<String, Int>()
     while (true) {
-        // D-103: a transfer already under way (a photo arriving, or one being sent) holds
-        // this phone's one Wi-Fi Direct slot; wait it out instead of queueing behind it.
-        if (WifiDirectTransferGate.isBusy()) {
-            delay(AttachmentResendPolicy.CHECK_INTERVAL_MS)
-            continue
-        }
         // D-110: waiting photos (picked with no connection) as well as failed ones.
-        val next = messageRepository.getUnsentOutgoingAttachments(conversationId)
-            .firstOrNull { (triesById[it.id] ?: 0) < AttachmentResendPolicy.TRIES_PER_CONNECTION }
+        // D-116: voice notes first, even while a transfer holds this phone's one Wi-Fi
+        // Direct slot (D-103), which everything else waits out instead of queueing behind.
+        val next = AttachmentResendOrder.next(
+            unsent = messageRepository.getUnsentOutgoingAttachments(conversationId),
+            triesById = triesById,
+            triesPerConnection = AttachmentResendPolicy.TRIES_PER_CONNECTION,
+            wifiDirectBusy = WifiDirectTransferGate.isBusy()
+        )
         if (next == null) {
             delay(AttachmentResendPolicy.CHECK_INTERVAL_MS)
             continue
@@ -762,7 +945,7 @@ private fun bubbleColors(message: Message): BubbleColors {
 }
 
 @Composable
-private fun MessageRow(message: Message, startsRun: Boolean, onSaveToGallery: (Message) -> Unit) {
+private fun MessageRow(message: Message, startsRun: Boolean, onSaveToGallery: (Message) -> Unit, voicePlayer: VoiceNotePlayer) {
     val isOutgoing = message.direction == MessageDirection.OUTGOING
     val maxBubbleWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
     Row(
@@ -772,7 +955,9 @@ private fun MessageRow(message: Message, startsRun: Boolean, onSaveToGallery: (M
         // docs/08 §10: an attachment message reuses this row's existing
         // outgoing/incoming alignment, only the bubble's content branches, a chat with
         // attachments still reads as one continuous thread, not a separate screen.
-        if (message.attachmentState != null) {
+        if (message.attachmentState != null && message.isVoiceNote()) {
+            VoiceNoteBubble(message, maxBubbleWidth, voicePlayer)
+        } else if (message.attachmentState != null) {
             AttachmentBubble(message, maxBubbleWidth, onSaveToGallery)
         } else {
             TextBubble(message, maxBubbleWidth)
@@ -990,6 +1175,101 @@ private fun AttachmentBubble(message: Message, maxWidth: Dp, onSaveToGallery: (M
     }
 }
 
+// D-115: a voice note's bubble: play or pause, how far it has played, and its length,
+// with the same ticks as a text. Playable once its file is on this phone (your own, or a
+// received one whose hash matched); until then it says Receiving, or Failed.
+@Composable
+private fun VoiceNoteBubble(message: Message, maxWidth: Dp, player: VoiceNotePlayer) {
+    val isOutgoing = message.direction == MessageDirection.OUTGOING
+    val colors = bubbleColors(message)
+    val attachmentState = message.attachmentState ?: return
+    val playable = attachmentState == AttachmentState.LOCAL || attachmentState == AttachmentState.RECEIVED
+    val path = message.attachmentLocalPath
+    val durationMs by produceState<Long?>(initialValue = null, path, playable) {
+        value = if (playable && path != null) withContext(Dispatchers.IO) { VoiceNotePlayer.durationMs(path) } else null
+    }
+    val active = player.activeMessageId == message.id
+    val playing = active && player.isPlaying
+    var positionMs by remember { mutableIntStateOf(0) }
+    LaunchedEffect(active, playing) {
+        if (!active) {
+            positionMs = 0
+            return@LaunchedEffect
+        }
+        positionMs = player.positionMs()
+        while (playing) {
+            delay(VOICE_PROGRESS_TICK_MS)
+            positionMs = player.positionMs()
+        }
+    }
+    val progress = durationMs?.takeIf { it > 0 }?.let { (positionMs.toFloat() / it).coerceIn(0f, 1f) } ?: 0f
+    val detail = when {
+        !playable -> attachmentStateText(attachmentState)
+        active -> formatVoiceDuration(positionMs.toLong())
+        else -> durationMs?.let(::formatVoiceDuration) ?: ""
+    }
+    val detailColor = if (!isOutgoing && attachmentState == AttachmentState.FAILED) BeaconColors.Danger else colors.meta
+    val playLabel = stringResource(if (playing) R.string.voice_pause_description else R.string.voice_play_description)
+    val noteLabel = stringResource(R.string.voice_note_label)
+
+    Row(
+        modifier = Modifier
+            .width(minOf(maxWidth, ATTACHMENT_BUBBLE_WIDTH))
+            .clip(if (isOutgoing) OutgoingBubbleShape else IncomingBubbleShape)
+            .background(colors.background)
+            .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(colors.tile)
+                .clickable(enabled = playable && path != null, role = Role.Button) {
+                    if (path != null) player.toggle(message.id, path)
+                }
+                .semantics { contentDescription = if (playable) playLabel else noteLabel },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                when {
+                    !playable -> BeaconIcons.Mic
+                    playing -> BeaconIcons.Pause
+                    else -> BeaconIcons.Play
+                },
+                contentDescription = null,
+                tint = colors.tileIcon,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(colors.meta.copy(alpha = 0.3f))
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth(progress)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(colors.content)
+                )
+            }
+            Row(modifier = Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(detail, style = MaterialTheme.typography.labelSmall, color = detailColor, modifier = Modifier.weight(1f))
+                MetaLine(message, colors.meta)
+            }
+        }
+    }
+}
+
+private const val VOICE_PROGRESS_TICK_MS = 50L
+
 @Composable
 private fun AttachmentName(message: Message, color: Color) {
     Text(
@@ -1097,7 +1377,7 @@ private fun messageStatusText(status: MessageStatus): String = stringResource(
 )
 
 // D-088: a rounded message box with the attach button inside it and a round send button
-// beside it. Attaching needs a live connection (attachEnabled): docs/08 §10's offer and
+// beside it, which is the mic while nothing is typed (D-115). Attaching needs a live connection (attachEnabled): docs/08 §10's offer and
 // response, and the file itself over Wi-Fi Direct, are phone to phone. Text also works
 // without one when it can go through the mesh (D-095); the hint says which.
 @Composable
@@ -1105,12 +1385,23 @@ private fun MessageInput(
     textEnabled: Boolean,
     attachEnabled: Boolean,
     throughMesh: Boolean,
+    voiceEnabled: Boolean,
+    recording: RecordingMode,
+    currentRecording: () -> RecordingMode,
+    recordingElapsedMs: Long,
+    onRecordStart: (locked: Boolean) -> Boolean,
+    onRecordLock: () -> Unit,
+    onRecordFinish: () -> Unit,
+    onRecordCancel: () -> Unit,
     onSend: (String) -> Unit,
     onAttach: () -> Unit
 ) {
     var text by remember { mutableStateOf("") }
     val enabled = textEnabled
     val canSend = enabled && text.isNotBlank()
+    // D-115: with nothing typed, the send button is the mic, as in other messengers.
+    val showMic = recording != RecordingMode.NONE || (voiceEnabled && text.isBlank())
+    var slideX by remember { mutableFloatStateOf(0f) }
     val sendLabel = stringResource(R.string.chat_send_button)
     val colors = MaterialTheme.colorScheme
 
@@ -1130,59 +1421,240 @@ private fun MessageInput(
                 .padding(start = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onAttach, enabled = attachEnabled) {
-                Icon(BeaconIcons.Plus, contentDescription = stringResource(R.string.chat_attach_description))
+            if (recording != RecordingMode.NONE) {
+                RecordingBar(recording, recordingElapsedMs, slideX, onRecordCancel)
+            } else {
+                IconButton(onClick = onAttach, enabled = attachEnabled) {
+                    Icon(BeaconIcons.Plus, contentDescription = stringResource(R.string.chat_attach_description))
+                }
+                TextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    enabled = enabled,
+                    placeholder = {
+                        Text(
+                            stringResource(
+                                when {
+                                    !enabled -> R.string.chat_message_hint_waiting
+                                    throughMesh -> R.string.chat_message_hint_mesh
+                                    else -> R.string.chat_message_hint
+                                }
+                            ),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    },
+                    textStyle = MaterialTheme.typography.bodyLarge,
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                        focusedPlaceholderColor = colors.onSurfaceVariant,
+                        unfocusedPlaceholderColor = colors.onSurfaceVariant,
+                        disabledPlaceholderColor = colors.onSurfaceVariant
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
             }
-            TextField(
-                value = text,
-                onValueChange = { text = it },
-                enabled = enabled,
-                placeholder = {
-                    Text(
-                        stringResource(
-                            when {
-                                !enabled -> R.string.chat_message_hint_waiting
-                                throughMesh -> R.string.chat_message_hint_mesh
-                                else -> R.string.chat_message_hint
-                            }
-                        ),
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                },
-                textStyle = MaterialTheme.typography.bodyLarge,
-                maxLines = 5,
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.Transparent,
-                    unfocusedContainerColor = Color.Transparent,
-                    disabledContainerColor = Color.Transparent,
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    disabledIndicatorColor = Color.Transparent,
-                    focusedPlaceholderColor = colors.onSurfaceVariant,
-                    unfocusedPlaceholderColor = colors.onSurfaceVariant,
-                    disabledPlaceholderColor = colors.onSurfaceVariant
-                ),
-                modifier = Modifier.weight(1f)
-            )
         }
         Spacer(Modifier.width(8.dp))
-        Box(
-            modifier = Modifier
-                .size(56.dp)
-                .clip(CircleShape)
-                .background(if (canSend) colors.primary else colors.primary.copy(alpha = 0.35f))
-                .clickable(enabled = canSend, role = Role.Button) {
-                    val trimmed = text.trim()
-                    if (trimmed.isNotEmpty()) {
-                        onSend(trimmed)
-                        text = ""
-                    }
+        Box(contentAlignment = Alignment.Center) {
+            if (showMic) {
+                MicButton(
+                    recording = recording,
+                    currentRecording = currentRecording,
+                    onRecordStart = onRecordStart,
+                    onRecordLock = onRecordLock,
+                    onRecordFinish = onRecordFinish,
+                    onRecordCancel = onRecordCancel,
+                    onSlide = { slideX = it }
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) colors.primary else colors.primary.copy(alpha = 0.35f))
+                        .clickable(enabled = canSend, role = Role.Button) {
+                            val trimmed = text.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onSend(trimmed)
+                                text = ""
+                            }
+                        }
+                        .semantics { contentDescription = sendLabel },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(BeaconIcons.Send, contentDescription = null, tint = colors.onPrimary, modifier = Modifier.size(22.dp))
                 }
-                .semantics { contentDescription = sendLabel },
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(BeaconIcons.Send, contentDescription = null, tint = colors.onPrimary, modifier = Modifier.size(22.dp))
+            }
+            // Above the held mic: slide up here to keep recording without holding.
+            if (recording == RecordingMode.HOLDING) {
+                LockHint(Modifier.align(Alignment.TopCenter).offset(y = (-84).dp))
+            }
         }
+    }
+}
+
+// D-115: hold to record, let go to send, slide left to cancel, slide up to lock. Once
+// locked the button is Send. TalkBack can't hold and slide, so its tap starts a locked
+// recording, and a second tap sends it.
+@Composable
+private fun MicButton(
+    recording: RecordingMode,
+    currentRecording: () -> RecordingMode,
+    onRecordStart: (locked: Boolean) -> Boolean,
+    onRecordLock: () -> Unit,
+    onRecordFinish: () -> Unit,
+    onRecordCancel: () -> Unit,
+    onSlide: (Float) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val cancelPx = with(density) { VOICE_CANCEL_SLIDE.toPx() }
+    val lockPx = with(density) { VOICE_LOCK_SLIDE.toPx() }
+    // The gesture below runs for the button's whole life, so it reads the latest of these.
+    val start by rememberUpdatedState(onRecordStart)
+    val lock by rememberUpdatedState(onRecordLock)
+    val finish by rememberUpdatedState(onRecordFinish)
+    val cancel by rememberUpdatedState(onRecordCancel)
+    val mode by rememberUpdatedState(currentRecording)
+    val slide by rememberUpdatedState(onSlide)
+    val scale by animateFloatAsState(if (recording == RecordingMode.HOLDING) 1.22f else 1f, label = "micScale")
+    val description = stringResource(if (recording == RecordingMode.LOCKED) R.string.voice_send_action else R.string.voice_record_description)
+    val actionLabel = stringResource(if (recording == RecordingMode.LOCKED) R.string.voice_send_action else R.string.voice_record_action)
+
+    Box(
+        modifier = Modifier
+            .size(56.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(colors.primary)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    if (mode() == RecordingMode.LOCKED) {
+                        finish()
+                        return@awaitEachGesture
+                    }
+                    if (!start(false)) return@awaitEachGesture
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        // Stopped by itself at the time limit, or the app left the screen.
+                        if (mode() != RecordingMode.HOLDING) break
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null || !change.pressed) {
+                            finish()
+                            break
+                        }
+                        val offset = change.position - down.position
+                        slide(offset.x.coerceAtMost(0f))
+                        change.consume()
+                        if (offset.x < -cancelPx) {
+                            cancel()
+                            break
+                        }
+                        if (offset.y < -lockPx) {
+                            lock()
+                            break
+                        }
+                    }
+                    slide(0f)
+                }
+            }
+            .semantics {
+                contentDescription = description
+                onClick(label = actionLabel) {
+                    if (mode() == RecordingMode.LOCKED) finish() else start(true)
+                    true
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            if (recording == RecordingMode.LOCKED) BeaconIcons.Send else BeaconIcons.Mic,
+            contentDescription = null,
+            tint = colors.onPrimary,
+            modifier = Modifier.size(if (recording == RecordingMode.LOCKED) 22.dp else 24.dp)
+        )
+    }
+}
+
+// D-115: what the message box shows while recording: a pulsing red dot and the timer,
+// amber for the last 10 seconds; then "Slide to cancel" (following the finger) while
+// held, or a bin to throw the note away once locked.
+@Composable
+private fun RecordingBar(recording: RecordingMode, elapsedMs: Long, slideX: Float, onCancel: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val cancelPx = with(LocalDensity.current) { VOICE_CANCEL_SLIDE.toPx() }
+    val pulse by rememberInfiniteTransition(label = "recordingDot").animateFloat(
+        initialValue = 1f,
+        targetValue = 0.25f,
+        animationSpec = infiniteRepeatable(tween(600), RepeatMode.Reverse),
+        label = "recordingDotAlpha"
+    )
+    val timerColor = if (elapsedMs >= VoiceNotes.WARN_AFTER_MS) BeaconColors.Amber else colors.onSurface
+    Row(
+        modifier = Modifier.fillMaxWidth().height(56.dp).padding(end = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (recording == RecordingMode.LOCKED) {
+            IconButton(onClick = onCancel) {
+                Icon(BeaconIcons.Trash, contentDescription = stringResource(R.string.voice_cancel_description), tint = BeaconColors.Danger)
+            }
+        } else {
+            Spacer(Modifier.width(14.dp))
+        }
+        Box(
+            Modifier
+                .size(10.dp)
+                .graphicsLayer { alpha = pulse }
+                .clip(CircleShape)
+                .background(BeaconColors.Danger)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(formatVoiceDuration(elapsedMs), style = MaterialTheme.typography.bodyLarge, color = timerColor)
+        Spacer(Modifier.weight(1f))
+        if (recording == RecordingMode.HOLDING) {
+            Row(
+                modifier = Modifier
+                    .offset { IntOffset(slideX.roundToInt(), 0) }
+                    .graphicsLayer { alpha = 1f - (-slideX / cancelPx).coerceIn(0f, 1f) * 0.8f },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(BeaconIcons.Back, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                Text(stringResource(R.string.voice_slide_to_cancel), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            }
+        } else {
+            Text(stringResource(R.string.voice_recording), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        }
+    }
+}
+
+// D-115: a small pill above the held mic, pointing up at where the lock is.
+@Composable
+private fun LockHint(modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val description = stringResource(R.string.voice_lock_hint)
+    Column(
+        modifier = modifier
+            .shadow(2.dp, RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(20.dp))
+            .background(colors.surface)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .semantics { contentDescription = description },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(BeaconIcons.Lock, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.height(4.dp))
+        Icon(BeaconIcons.ChevronUp, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
     }
 }

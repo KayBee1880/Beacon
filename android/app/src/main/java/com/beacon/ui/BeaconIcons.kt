@@ -86,6 +86,14 @@ object BeaconIcons {
         )
     }
     val Share by lazy { stroke("Share", "M12 15V3M7 8l5-5 5 5", "M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6") }
+    // D-115: voice notes. The mic replaces the send button while the message box is
+    // empty; play and pause sit in a voice note's bubble; the bin cancels a locked
+    // recording, and the up chevron points at the lock while one is held.
+    val Mic by lazy { stroke("Mic", "M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0z", "M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21") }
+    val Play by lazy { stroke("Play", "M8 5.5v13l10.5-6.5z") }
+    val Pause by lazy { stroke("Pause", "M9 5.5v13M15 5.5v13", width = 2.6f) }
+    val Trash by lazy { stroke("Trash", "M4 7h16M10 11v6M14 11v6", "M6 7l1 13h10l1-13M9 7V4h6v3") }
+    val ChevronUp by lazy { stroke("ChevronUp", "M6 15l6-6 6 6") }
     val Copy by lazy { stroke("Copy", "M10 9h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z", "M5 15V5a1 1 0 0 1 1-1h10") }
 }
 

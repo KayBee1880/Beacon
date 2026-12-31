@@ -30,6 +30,9 @@
     <!-- D-097: scanning a contact card's QR code. Asked for only when you tap Scan. -->
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- D-115: recording voice notes. Asked for the first time you hold the mic button. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- D-111: notifications for new messages. Asked for on Android 13 and later, once,
          alongside the Wi-Fi Direct permission; Beacon works without it. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -43,6 +46,8 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- Not required: without a camera you can still add contacts by pasting a link. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Not required: without a microphone you can still hear voice notes, just not record one. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Not required: a device without Wi-Fi Direct hardware can still use the app for
          text messaging, only attachments (Milestone 7) are unavailable there. -->
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />

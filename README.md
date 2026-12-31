@@ -85,6 +85,7 @@ Principles this build has actually practiced so far, each checkable against the 
 | At-rest database encryption | SQLCipher (`net.zetetic:android-database-sqlcipher`), random passphrase wrapped by a dedicated Android Keystore AES-256-GCM key | Milestone 13, **runs on a physical phone** (Galaxy S22, Android 16, via the instrumented suite and the app itself, 2026-12-18), see [docs/14](docs/14-milestone-13-at-rest-database-encryption.md) |
 | Schema migrations | Real Room `Migration` objects for every version bump (1→2 through 4→5), destructive fallback removed except on downgrade | Milestone 14, code written, builds cleanly, **never yet run against a real prior-version database**, see [docs/15](docs/15-milestone-14-real-room-migrations.md) |
 | Instrumented testing | `androidx.test`/`room-testing`, `androidTest` suite covering `IdentityKeyStore`/`CryptoService`/`DatabaseKeyStore`/`BeaconDatabase` | Milestone 15, **12/12 tests passing on an emulator and on a physical Galaxy S22 (Android 16)**, see [docs/16](docs/16-milestone-15-instrumented-test-infrastructure.md) |
+| Voice notes | `MediaRecorder` Opus/Ogg (AAC/MP4 before Android 10), sent as encrypted 16 KB parts over the BLE chat link, `MediaPlayer` for playback | Milestone 17, **sent both ways between two phones, 2026-12-31**, see [docs/18](docs/18-milestone-17-voice-notes.md) |
 | Contact cards | Signed `beacon://contact` link carrying public keys only; QR codes drawn with ZXing core, scanned with `zxing-android-embedded` (no Google Play services) | Milestone 16, code written, **not yet built or run**, see [docs/17](docs/17-milestone-16-contact-cards-and-mesh-sending.md) |
 | Build | Gradle (Kotlin DSL), AGP 8.5.0 | Type-checked build scripts, IDE autocomplete on config itself |
 
@@ -109,8 +110,8 @@ Milestones 0 through 11 above are docs/00's original roadmap, in full. Everythin
 - [x] **Milestone 13: At-rest database encryption** (design + code written, closes the SQLCipher gap docs/02 named at Milestone 1; builds cleanly via `assembleDebug`; needs a real device to verify the database actually opens and behaves correctly at runtime)
 - [x] **Milestone 14: Real Room migrations** (design + code written, builds cleanly via `assembleDebug`; a real `Migration` for every version bump, 1→2 through 4→5, replacing the destructive fallback used until now; never actually run against a real prior-version database)
 - [x] **Milestone 15: Instrumented test infrastructure** (design + code written; a new `androidTest` suite closing the "real-device-only, deliberately not tested" gap named since Milestone 11; 12/12 tests passing via `connectedAndroidTest` on an emulator and on a physical Galaxy S22, 2026-12-18)
-- [x] **Milestone 16: Contact cards and sending through the mesh** ← current (design + code written; add someone from a signed QR code or link, and messages to anyone out of range go into the mesh at once; the Beacon ID is now a real fingerprint of the identity key; needs two phones to verify, and a third for a true relay)
-- [ ] **Milestone 17: Voice notes** (planned, not started; short voice notes sent over the Bluetooth chat link in pieces, not through Wi-Fi Direct or the mesh; see [docs/18](docs/18-milestone-17-voice-notes.md))
+- [x] **Milestone 16: Contact cards and sending through the mesh** (design + code written; add someone from a signed QR code or link, and messages to anyone out of range go into the mesh at once; the Beacon ID is now a real fingerprint of the identity key; needs two phones to verify, and a third for a true relay)
+- [x] **Milestone 17: Voice notes** ← current (design + code written; hold the mic to record up to 60 seconds, sent over the Bluetooth chat link in 16 KB parts, not through Wi-Fi Direct or the mesh; **sent and played both ways between two phones, 2026-12-31**; the link's speed is still to be measured; see [docs/18](docs/18-milestone-17-voice-notes.md))
 
 Full roadmap with what each milestone delivers: [docs/00-foundations.md](docs/00-foundations.md#7-milestone-roadmap).
 
@@ -195,6 +196,7 @@ Beacon/
 - [docs/15-milestone-14-real-room-migrations.md](docs/15-milestone-14-real-room-migrations.md): replacing every schema bump's destructive fallback with a real migration, backfilling what can honestly be backfilled and wiping what can't
 - [docs/16-milestone-15-instrumented-test-infrastructure.md](docs/16-milestone-15-instrumented-test-infrastructure.md): closing the "real-device-only, deliberately not tested" gap named since Milestone 11, and why no migration-execution test exists yet either
 - [docs/17-milestone-16-contact-cards-and-mesh-sending.md](docs/17-milestone-16-contact-cards-and-mesh-sending.md): contact cards as signed QR codes and links, a real Beacon ID, and messages that enter the mesh as soon as someone is out of range
+- [docs/18-milestone-17-voice-notes.md](docs/18-milestone-17-voice-notes.md): voice notes over the Bluetooth chat link in 16 KB parts rather than Wi-Fi Direct, Opus recording, and why they stay out of the mesh
 - [docs/architecture/](docs/architecture/): Architecture Decision Records
 
 ## License

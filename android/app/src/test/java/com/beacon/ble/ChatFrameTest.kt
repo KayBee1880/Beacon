@@ -79,6 +79,14 @@ class ChatFrameTest {
         assertEquals(payload.toList(), (ChatFrame.decode(ChatFrame.EncryptedRelayPush(payload).encode()) as ChatFrame.EncryptedRelayPush).payload.toList())
         assertEquals(payload.toList(), (ChatFrame.decode(ChatFrame.EncryptedAttachmentOffer(payload).encode()) as ChatFrame.EncryptedAttachmentOffer).payload.toList())
         assertEquals(payload.toList(), (ChatFrame.decode(ChatFrame.EncryptedAttachmentResponse(payload).encode()) as ChatFrame.EncryptedAttachmentResponse).payload.toList())
+        assertEquals(payload.toList(), (ChatFrame.decode(ChatFrame.EncryptedVoiceNoteStart(payload).encode()) as ChatFrame.EncryptedVoiceNoteStart).payload.toList())
+        assertEquals(payload.toList(), (ChatFrame.decode(ChatFrame.EncryptedVoiceNotePart(payload).encode()) as ChatFrame.EncryptedVoiceNotePart).payload.toList())
+    }
+
+    @Test
+    fun `voice note frames use types 0x09 and 0x0A`() {
+        assertEquals(0x09.toByte(), ChatFrame.EncryptedVoiceNoteStart(byteArrayOf(1)).encode()[0])
+        assertEquals(0x0A.toByte(), ChatFrame.EncryptedVoiceNotePart(byteArrayOf(1)).encode()[0])
     }
 
     @Test

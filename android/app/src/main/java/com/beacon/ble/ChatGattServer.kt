@@ -6,6 +6,7 @@ import com.beacon.diagnostics.BeaconLog
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import com.beacon.data.AttachmentState
+import com.beacon.data.Message
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Identity
 import com.beacon.data.MessageRepository
@@ -15,7 +16,11 @@ import com.beacon.data.partialAttachmentPath
 import com.beacon.wifidirect.WifiDirectFileTransfer
 import com.beacon.wifidirect.WifiDirectTransferGate
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.SecretKey
@@ -53,6 +58,14 @@ class ChatGattServer(
     // session key lives only as long as the connection does; nothing here is persisted.
     private val sessionsByDeviceAddress = ConcurrentHashMap<String, Session>()
 
+    // D-116: the voice note each connected phone is sending, if any. rows holds the work
+    // of adding each note's row, so a part or the end never runs ahead of it.
+    private class VoiceNoteReceipt {
+        val assembler = VoiceNoteAssembler()
+        val rows = HashMap<String, Deferred<Message?>>()
+    }
+    private val voiceNotesByDeviceAddress = ConcurrentHashMap<String, VoiceNoteReceipt>()
+
     // D-106: false when the frame needs a session this server doesn't have (it restarted
     // while the other phone's link stayed up). BlePeripheralRole then answers the write
     // with SESSION_UNKNOWN_STATUS, so the sender reconnects instead of writing into a
@@ -75,6 +88,8 @@ class ChatGattServer(
             // from here (docs/08's asymmetry note); a response arriving at the peripheral
             // side would mean the peer's central-role code has a bug.
             is ChatFrame.EncryptedAttachmentResponse -> BeaconLog.w(TAG, "Unexpected attachment response on an incoming connection")
+            is ChatFrame.EncryptedVoiceNoteStart -> handleVoiceNoteStart(device, frame)
+            is ChatFrame.EncryptedVoiceNotePart -> handleVoiceNotePart(device, frame)
             null -> BeaconLog.w(TAG, "Unrecognized or malformed frame from ${device.address}")
         }
         return true
@@ -82,6 +97,14 @@ class ChatGattServer(
 
     fun onDeviceDisconnected(device: BluetoothDevice) {
         sessionsByDeviceAddress.remove(device.address)
+        // D-116: a note cut off part way says Failed; the sender sends it again later.
+        val receipt = voiceNotesByDeviceAddress.remove(device.address) ?: return
+        val unfinished = synchronized(receipt) {
+            val id = receipt.assembler.inProgressMessageId
+            receipt.assembler.reset()
+            id?.let { it to receipt.rows.remove(it) }
+        }
+        if (unfinished != null) scope.launch { failVoiceNoteRow(unfinished.first, unfinished.second) }
     }
 
     // D-073 (replacing D-018's address lookup): the frame names who it claims to be, and
@@ -231,6 +254,125 @@ class ChatGattServer(
             received -> messageRepository.markAttachmentState(transferring, AttachmentState.RECEIVED)
             !alreadyReceived -> messageRepository.markAttachmentState(transferring, AttachmentState.FAILED)
         }
+    }
+
+    // D-116: the start of a voice note. Its row appears at once, saying Receiving, the same
+    // as an attachment offer's (no new columns: the attachment ones describe it).
+    private fun handleVoiceNoteStart(device: BluetoothDevice, frame: ChatFrame.EncryptedVoiceNoteStart) {
+        val session = sessionsByDeviceAddress[device.address] ?: return
+        val plaintext = decryptOrNull(session.sessionKey, frame.payload) ?: return
+        val start = VoiceNoteFramePlaintext.decodeStart(plaintext) ?: run {
+            BeaconLog.w(TAG, "Malformed voice note start from ${device.address}")
+            return
+        }
+        val receipt = voiceNotesByDeviceAddress.getOrPut(device.address) { VoiceNoteReceipt() }
+        synchronized(receipt) {
+            // A new start while another note was coming means the other was given up on.
+            val abandoned = receipt.assembler.inProgressMessageId?.takeIf { it != start.messageId }
+            if (abandoned != null) {
+                val abandonedRow = receipt.rows.remove(abandoned)
+                scope.launch { failVoiceNoteRow(abandoned, abandonedRow) }
+            }
+            val outcome = receipt.assembler.start(start)
+            if (outcome is VoiceNoteAssembler.Outcome.Dropped) {
+                BeaconLog.w(TAG, "Refusing a voice note from ${device.address}: ${outcome.reason}")
+                return
+            }
+            receipt.rows[start.messageId] = scope.async { addVoiceNoteRow(device, session, start) }
+        }
+    }
+
+    private suspend fun addVoiceNoteRow(device: BluetoothDevice, session: Session, start: VoiceNoteStart): Message {
+        val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
+        val message = messageRepository.receiveIncomingAttachmentOffer(
+            conversationId = conversation.id,
+            messageId = start.messageId,
+            fileName = start.fileName,
+            mimeType = start.mimeType,
+            sizeBytes = start.sizeBytes,
+            contentHash = start.contentHash,
+            localPath = File(context.filesDir, "attachments/${start.messageId}").absolutePath
+        )
+        // A note this phone already has, sent again because the earlier ack was lost:
+        // ack it now, and the sender stops sending the rest.
+        if (message.attachmentState == AttachmentState.RECEIVED) {
+            sendAck(device, session, start.messageId)
+            return message
+        }
+        return messageRepository.markAttachmentState(message, AttachmentState.TRANSFERRING)
+    }
+
+    private fun handleVoiceNotePart(device: BluetoothDevice, frame: ChatFrame.EncryptedVoiceNotePart) {
+        val session = sessionsByDeviceAddress[device.address] ?: return
+        val plaintext = decryptOrNull(session.sessionKey, frame.payload) ?: return
+        val part = VoiceNoteFramePlaintext.decodePart(plaintext) ?: run {
+            BeaconLog.w(TAG, "Malformed voice note part from ${device.address}")
+            return
+        }
+        val receipt = voiceNotesByDeviceAddress[device.address] ?: return
+        val (outcome, row) = synchronized(receipt) {
+            val outcome = receipt.assembler.part(part)
+            val row = when (outcome) {
+                is VoiceNoteAssembler.Outcome.Complete -> receipt.rows.remove(outcome.start.messageId)
+                is VoiceNoteAssembler.Outcome.Dropped -> receipt.rows.remove(outcome.messageId)
+                else -> null
+            }
+            outcome to row
+        }
+        when (outcome) {
+            is VoiceNoteAssembler.Outcome.Complete -> scope.launch { finishVoiceNote(device, session, outcome, row) }
+            is VoiceNoteAssembler.Outcome.Dropped -> {
+                BeaconLog.w(TAG, "Dropping a voice note from ${device.address}: ${outcome.reason}")
+                scope.launch { failVoiceNoteRow(outcome.messageId, row) }
+            }
+            else -> Unit
+        }
+    }
+
+    // D-116: the whole note is here and its hash matched (VoiceNoteAssembler). Written
+    // beside its real path and moved there (D-102), then Received, then acked.
+    private suspend fun finishVoiceNote(
+        device: BluetoothDevice,
+        session: Session,
+        complete: VoiceNoteAssembler.Outcome.Complete,
+        row: Deferred<Message?>?
+    ) {
+        row?.await()
+        val message = messageRepository.getById(complete.start.messageId) ?: return
+        if (message.attachmentState != AttachmentState.RECEIVED) {
+            val destinationFile = File(message.attachmentLocalPath ?: return)
+            val saved = withContext(Dispatchers.IO) {
+                try {
+                    destinationFile.parentFile?.mkdirs()
+                    val partialFile = File(partialAttachmentPath(destinationFile.absolutePath))
+                    partialFile.writeBytes(complete.bytes)
+                    moveIntoPlace(partialFile, destinationFile)
+                } catch (e: Exception) {
+                    BeaconLog.w(TAG, "Couldn't save a received voice note", e)
+                    false
+                }
+            }
+            if (!saved) {
+                messageRepository.markAttachmentState(message, AttachmentState.FAILED)
+                return
+            }
+            messageRepository.markAttachmentState(message, AttachmentState.RECEIVED)
+        }
+        sendAck(device, session, message.id)
+    }
+
+    // A note already received stays that way, whatever a later try does (D-102). Waits
+    // for the row to be added first, so adding it can't undo the Failed.
+    private suspend fun failVoiceNoteRow(messageId: String, row: Deferred<Message?>?) {
+        row?.await()
+        val message = messageRepository.getById(messageId) ?: return
+        if (message.attachmentState == AttachmentState.RECEIVED) return
+        messageRepository.markAttachmentState(message, AttachmentState.FAILED)
+    }
+
+    private fun sendAck(device: BluetoothDevice, session: Session, messageId: String) {
+        val ackPayload = cryptoService.encrypt(session.sessionKey, ChatMessagePlaintext.encodeAck(messageId))
+        sendToDevice(device, ChatFrame.EncryptedAck(ackPayload).encode())
     }
 
     private fun handleAck(device: BluetoothDevice, frame: ChatFrame.EncryptedAck) {

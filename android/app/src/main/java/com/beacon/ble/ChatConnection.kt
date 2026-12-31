@@ -12,6 +12,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.beacon.diagnostics.BeaconLog
 import com.beacon.crypto.ChatMessagePlaintext
@@ -23,19 +24,26 @@ import com.beacon.data.MessageRepository
 import com.beacon.data.MessageStatus
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
+import com.beacon.voice.VoiceNotes
+import com.beacon.voice.isVoiceNote
 import com.beacon.wifidirect.WifiDirectFileTransfer
 import com.beacon.wifidirect.WifiDirectTransferGate
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.KeyPair
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.SecretKey
 
@@ -56,6 +64,13 @@ private const val GATE_POLL_MS = 1_000L
 // D-103: from sending an offer to its answer. The receiver first hosts a group, which can
 // take up to 30 s (WifiDirectFileTransfer's CONNECTION_TIMEOUT_MS), so this leaves margin.
 private const val OFFER_RESPONSE_TIMEOUT_MS = 45_000L
+// D-116: how long one voice note frame may take to be written. A 16 KB part is about 33
+// chunk writes, a few seconds even on a slow link, plus whatever was queued ahead of it.
+private const val VOICE_NOTE_FRAME_TIMEOUT_MS = 20_000L
+// D-116: from the last part written to the other phone's ack, which it sends once the
+// note has checked out. Past this the note is Failed, and the open chat sends it again.
+private const val VOICE_NOTE_ACK_TIMEOUT_MS = 20_000L
+private const val VOICE_NOTE_ACK_POLL_MS = 300L
 
 enum class ChatConnectionState { CONNECTING, HANDSHAKING, READY, FAILED, DISCONNECTED }
 
@@ -71,6 +86,9 @@ private sealed class PendingWrite {
     // as Relay above, offer delivery/failure is decided by the response frame, not by
     // whether this particular GATT write itself succeeded.
     data class AttachmentOfferWrite(val bytes: ByteArray) : PendingWrite()
+    // D-116: a voice note's start or part frame. The sender waits on `written` before
+    // queueing the next part, so other frames can go in between.
+    data class VoiceNoteFrame(val bytes: ByteArray, val written: CompletableDeferred<Boolean>) : PendingWrite()
 }
 
 /**
@@ -114,6 +132,13 @@ class ChatConnection(
     // over a separate BLE link, never here). Keyed by messageId so a response can find
     // the Message/file it belongs to.
     private val pendingOutgoingAttachments = ConcurrentHashMap<String, Message>()
+
+    // D-116: one voice note goes out at a time on this link; a second waits its turn.
+    private val voiceNoteMutex = Mutex()
+    // D-116: notes being sent or waiting for their ack. A note recorded while connected is
+    // sent at once, and the open chat's resend loop can find it still Sending; without
+    // this it would wait its turn and then send the whole note a second time.
+    private val voiceNotesInProgress: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     // A GATT connection only allows one write in flight at a time; RX carries three
     // different frame kinds (handshake, messages, acks), so they're queued and sent one
@@ -202,6 +227,8 @@ class ChatConnection(
             scope.launch(NonCancellable) { unanswered.forEach { messageRepository.markFailed(it) } }
         }
         synchronized(writeLock) {
+            // D-116: a voice note waiting on one of its frames hears that it won't go.
+            (listOfNotNull(writeInFlight) + writeQueue).forEach { (it as? PendingWrite.VoiceNoteFrame)?.written?.complete(false) }
             writeQueue.clear()
             writeInFlight = null
             inFlightChunks.clear()
@@ -229,6 +256,11 @@ class ChatConnection(
     // sendMessage: attempted before READY, it just fails, ChatScreen already gates the
     // attach button on connectionState per docs/08 §10.
     suspend fun sendAttachment(message: Message) {
+        // D-116: a voice note goes over this Bluetooth link instead of Wi-Fi Direct.
+        if (message.isVoiceNote()) {
+            sendVoiceNote(message)
+            return
+        }
         val key = sessionKey ?: run {
             messageRepository.markFailed(message)
             return
@@ -284,6 +316,103 @@ class ChatConnection(
                 WifiDirectTransferGate.release(message.id)
                 messageRepository.markFailed(message)
             }
+        }
+    }
+
+    // D-116: the start frame, then each 16 KB part, each queued once the one before it has
+    // been written. One tick once the last part is written, two once the other phone acks
+    // the whole, hash-checked note. A link that ends part way leaves it Failed, and the
+    // open chat sends it again from the start when it next connects (resendFailedAttachments).
+    private suspend fun sendVoiceNote(message: Message) {
+        if (!voiceNotesInProgress.add(message.id)) return
+        var finished = false
+        try {
+            val written = voiceNoteMutex.withLock { writeVoiceNote(message) }
+            if (written) awaitVoiceNoteAck(message)
+            finished = true
+        } finally {
+            voiceNotesInProgress.remove(message.id)
+            // The chat closed part way (its scope was cancelled): not left on the clock.
+            if (!finished) withContext(NonCancellable) { messageRepository.markFailed(message) }
+        }
+    }
+
+    // True once every part is written; false (with the note marked Failed, or already
+    // Delivered) otherwise.
+    private suspend fun writeVoiceNote(message: Message): Boolean {
+        val key = sessionKey ?: run {
+            messageRepository.markFailed(message)
+            return false
+        }
+        // Two tries can overlap (sent as it was recorded, and found by the resend loop).
+        if (messageRepository.getById(message.id)?.status == MessageStatus.DELIVERED) return false
+        val bytes = withContext(Dispatchers.IO) {
+            message.attachmentLocalPath?.let(::File)?.takeIf { it.isFile }?.readBytes()
+        }
+        if (bytes == null || bytes.isEmpty() || bytes.size > VoiceNotes.MAX_BYTES) {
+            BeaconLog.w(TAG, "Voice note file is missing or too large; not sending it")
+            messageRepository.markFailed(message)
+            return false
+        }
+        val parts = VoiceNoteParts.split(bytes)
+        val start = VoiceNoteStart(
+            messageId = message.id,
+            fileName = message.attachmentFileName ?: "",
+            mimeType = message.attachmentMimeType ?: "",
+            sizeBytes = bytes.size.toLong(),
+            contentHash = sha256(bytes),
+            partCount = parts.size
+        )
+        val startedAt = SystemClock.elapsedRealtime()
+        // D-116: a shorter connection interval while the note goes, for speed; back to
+        // the default afterwards, since it costs battery on both phones.
+        gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        try {
+            if (!writeVoiceNoteFrame(key, ChatFrame.EncryptedVoiceNoteStart(cryptoService.encrypt(key, VoiceNoteFramePlaintext.encodeStart(start))))) {
+                return voiceNoteWriteFailed(message)
+            }
+            parts.forEachIndexed { index, data ->
+                // The other phone already had it (an earlier try's ack was lost) and has
+                // just acked again: the rest would only be thrown away there.
+                if (messageRepository.getById(message.id)?.status == MessageStatus.DELIVERED) return false
+                val part = VoiceNotePart(message.id, index, data)
+                if (!writeVoiceNoteFrame(key, ChatFrame.EncryptedVoiceNotePart(cryptoService.encrypt(key, VoiceNoteFramePlaintext.encodePart(part))))) {
+                    return voiceNoteWriteFailed(message)
+                }
+            }
+        } finally {
+            gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+        }
+        // D-116: the measurement docs/18 §7 asks for, read off Diagnostics on either phone.
+        val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1)
+        val kbPerSecond = bytes.size / 1024.0 / (elapsedMs / 1000.0)
+        BeaconLog.d(TAG, "Voice note sent: ${bytes.size} bytes in ${parts.size} parts, ${elapsedMs} ms (${String.format(Locale.US, "%.1f", kbPerSecond)} KB/s)")
+        messageRepository.markSent(message)
+        return true
+    }
+
+    private suspend fun voiceNoteWriteFailed(message: Message): Boolean {
+        BeaconLog.w(TAG, "A voice note frame wasn't written; the note will be sent again")
+        messageRepository.markFailed(message)
+        return false
+    }
+
+    private suspend fun writeVoiceNoteFrame(key: SecretKey, frame: ChatFrame): Boolean {
+        if (sessionKey !== key) return false
+        val written = CompletableDeferred<Boolean>()
+        enqueueWrite(PendingWrite.VoiceNoteFrame(frame.encode(), written))
+        return withTimeoutOrNull(VOICE_NOTE_FRAME_TIMEOUT_MS) { written.await() } == true
+    }
+
+    // The ack itself marks the note Delivered (handleAck); this only gives up on it.
+    private suspend fun awaitVoiceNoteAck(message: Message) {
+        val delivered = withTimeoutOrNull(VOICE_NOTE_ACK_TIMEOUT_MS) {
+            while (messageRepository.getById(message.id)?.status != MessageStatus.DELIVERED) delay(VOICE_NOTE_ACK_POLL_MS)
+            true
+        } == true
+        if (!delivered) {
+            BeaconLog.w(TAG, "No confirmation for a voice note within ${VOICE_NOTE_ACK_TIMEOUT_MS}ms")
+            messageRepository.markFailed(message)
         }
     }
 
@@ -346,6 +475,7 @@ class ChatConnection(
             is PendingWrite.Ack -> next.bytes
             is PendingWrite.Relay -> next.bytes
             is PendingWrite.AttachmentOfferWrite -> next.bytes
+            is PendingWrite.VoiceNoteFrame -> next.bytes
         }
         inFlightChunks.clear()
         inFlightChunks.addAll(FrameChunks.split(bytes, maxValueBytes))
@@ -393,6 +523,7 @@ class ChatConnection(
         val completed = writeInFlight
         writeInFlight = null
         inFlightChunks.clear()
+        if (completed is PendingWrite.VoiceNoteFrame) completed.written.complete(success)
         if (completed is PendingWrite.OutgoingMessage) {
             scope.launch {
                 if (success) {
@@ -414,6 +545,7 @@ class ChatConnection(
     }
 
     private fun failPendingWrite(write: PendingWrite) {
+        if (write is PendingWrite.VoiceNoteFrame) write.written.complete(false)
         if (write is PendingWrite.OutgoingMessage) {
             scope.launch { messageRepository.scheduleRetry(write.message) }
         }
@@ -555,6 +687,9 @@ class ChatConnection(
                 // asymmetry note); an offer arriving here would mean the peer's GATT
                 // server code has a bug, not something to act on.
                 is ChatFrame.EncryptedAttachmentOffer -> BeaconLog.w(TAG, "Unexpected attachment offer on an outgoing connection")
+                // Voice notes go the same one way as attachment offers (D-116).
+                is ChatFrame.EncryptedVoiceNoteStart, is ChatFrame.EncryptedVoiceNotePart ->
+                    BeaconLog.w(TAG, "Unexpected voice note frame on an outgoing connection")
                 null -> BeaconLog.w(TAG, "Unrecognized or malformed frame from peer")
             }
         }

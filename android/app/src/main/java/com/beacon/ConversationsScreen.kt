@@ -72,6 +72,7 @@ import com.beacon.ui.RingedAvatar
 import com.beacon.ui.TabHeader
 import com.beacon.ui.Tag
 import com.beacon.ui.formatListTime
+import com.beacon.voice.isVoiceNote
 import kotlinx.coroutines.flow.combine
 
 private data class ChatRowState(
@@ -371,14 +372,24 @@ private fun PreviewLine(latest: Message?, unread: Boolean) {
         }
         val text = if (latest.attachmentState != null) {
             val isImage = latest.attachmentMimeType?.startsWith("image/") == true
+            // D-115: a voice note says so, rather than showing its file name.
+            val isVoiceNote = latest.isVoiceNote()
             Icon(
-                if (isImage) BeaconIcons.Image else BeaconIcons.File,
+                when {
+                    isImage -> BeaconIcons.Image
+                    isVoiceNote -> BeaconIcons.Mic
+                    else -> BeaconIcons.File
+                },
                 contentDescription = null,
                 tint = muted,
                 modifier = Modifier.size(15.dp)
             )
             Spacer(Modifier.width(4.dp))
-            if (isImage) stringResource(R.string.chats_preview_photo) else latest.attachmentFileName ?: stringResource(R.string.chats_preview_file)
+            when {
+                isImage -> stringResource(R.string.chats_preview_photo)
+                isVoiceNote -> stringResource(R.string.chats_preview_voice_note)
+                else -> latest.attachmentFileName ?: stringResource(R.string.chats_preview_file)
+            }
         } else {
             latest.content
         }

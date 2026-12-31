@@ -13,6 +13,9 @@ private const val FRAME_TYPE_RELAY_REQUEST: Byte = 0x05
 private const val FRAME_TYPE_RELAY_PUSH: Byte = 0x06
 private const val FRAME_TYPE_ATTACHMENT_OFFER: Byte = 0x07
 private const val FRAME_TYPE_ATTACHMENT_RESPONSE: Byte = 0x08
+// D-116: a voice note goes over this same link, a start frame and then its parts.
+private const val FRAME_TYPE_VOICE_NOTE_START: Byte = 0x09
+private const val FRAME_TYPE_VOICE_NOTE_PART: Byte = 0x0A
 
 // A message id (Message.id, also RelayEnvelope.messageId) is always a UUID.toString(),
 // exactly 36 ASCII characters, so the id lists below need no length prefix per entry.
@@ -24,7 +27,7 @@ private const val CONTENT_HASH_LENGTH_BYTES = 32
 
 /**
  * Everything sent over BeaconGattProfile's RX/TX characteristics (docs/04 §5, docs/07 §8,
- * docs/08 §3) is one of these eight frames. The handshake frame travels unencrypted (it's
+ * docs/08 §3, docs/18 §4) is one of these ten frames. The handshake frame travels unencrypted (it's
  * what establishes the key); every other frame carries only CryptoService's already-
  * encrypted bytes, message/ack/attachment-offer/attachment-response with the per-hop
  * session key, relay frames the same way (docs/07 §8, relay's own end-to-end encryption
@@ -49,6 +52,8 @@ sealed class ChatFrame {
     data class EncryptedRelayPush(val payload: ByteArray) : ChatFrame()
     data class EncryptedAttachmentOffer(val payload: ByteArray) : ChatFrame()
     data class EncryptedAttachmentResponse(val payload: ByteArray) : ChatFrame()
+    data class EncryptedVoiceNoteStart(val payload: ByteArray) : ChatFrame()
+    data class EncryptedVoiceNotePart(val payload: ByteArray) : ChatFrame()
 
     fun encode(): ByteArray = when (this) {
         is Handshake -> {
@@ -70,6 +75,8 @@ sealed class ChatFrame {
         is EncryptedRelayPush -> byteArrayOf(FRAME_TYPE_RELAY_PUSH) + payload
         is EncryptedAttachmentOffer -> byteArrayOf(FRAME_TYPE_ATTACHMENT_OFFER) + payload
         is EncryptedAttachmentResponse -> byteArrayOf(FRAME_TYPE_ATTACHMENT_RESPONSE) + payload
+        is EncryptedVoiceNoteStart -> byteArrayOf(FRAME_TYPE_VOICE_NOTE_START) + payload
+        is EncryptedVoiceNotePart -> byteArrayOf(FRAME_TYPE_VOICE_NOTE_PART) + payload
     }
 
     companion object {
@@ -84,6 +91,8 @@ sealed class ChatFrame {
                 FRAME_TYPE_RELAY_PUSH -> EncryptedRelayPush(bytes.copyOfRange(1, bytes.size))
                 FRAME_TYPE_ATTACHMENT_OFFER -> EncryptedAttachmentOffer(bytes.copyOfRange(1, bytes.size))
                 FRAME_TYPE_ATTACHMENT_RESPONSE -> EncryptedAttachmentResponse(bytes.copyOfRange(1, bytes.size))
+                FRAME_TYPE_VOICE_NOTE_START -> EncryptedVoiceNoteStart(bytes.copyOfRange(1, bytes.size))
+                FRAME_TYPE_VOICE_NOTE_PART -> EncryptedVoiceNotePart(bytes.copyOfRange(1, bytes.size))
                 else -> null
             }
         }
