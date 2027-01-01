@@ -36,7 +36,8 @@ class PeerRepositoryTest {
 
         repository.recordFromContactCard("ama-id", "Someone else", "other-enc")
 
-        assertEquals(before, dao.get("ama-id"))
+        // D-119: only their contact status changes; name, key and sightings stay.
+        assertEquals(before.copy(contactStatus = ContactStatus.ACCEPTED), dao.get("ama-id"))
     }
 
     @Test
@@ -74,5 +75,94 @@ class PeerRepositoryTest {
         repository.recordKnownFromRelay("kojo-id", "Kojo", "other-enc")
 
         assertEquals("kojo-enc", requireNotNull(dao.get("kojo-id")).encryptionPublicKey)
+    }
+
+    // D-119: who counts as a contact.
+    @Test
+    fun contactCardMakesThemAContact() = runTest {
+        repository.recordFromContactCard("ama-id", "Ama", "ama-enc")
+
+        assertEquals(ContactStatus.ACCEPTED, repository.contactStatus("ama-id"))
+    }
+
+    @Test
+    fun beingSeenNearbyOrThroughTheMeshNeverMakesSomeoneAContact() = runTest {
+        repository.recordSeen("ama-id", "Ama", seenAt = 5_000L)
+        repository.recordKnownFromRelay("kojo-id", "Kojo", "kojo-enc")
+
+        assertEquals(ContactStatus.NOT_ACCEPTED, repository.contactStatus("ama-id"))
+        assertEquals(ContactStatus.NOT_ACCEPTED, repository.contactStatus("kojo-id"))
+        assertNull(repository.contactStatus("nobody"))
+    }
+
+    @Test
+    fun beingSeenAgainKeepsAcceptOrBlockAndFirstSeen() = runTest {
+        repository.recordSeen("ama-id", "Ama", seenAt = 5_000L, encryptionPublicKey = "ama-enc")
+        repository.accept("ama-id")
+        repository.recordSeen("ama-id", "Ama B", seenAt = 9_000L, encryptionPublicKey = null)
+        repository.markSeen("ama-id", 12_000L)
+
+        val peer = requireNotNull(dao.get("ama-id"))
+        assertEquals(ContactStatus.ACCEPTED, peer.contactStatus)
+        assertEquals("Ama B", peer.displayName)
+        assertEquals("ama-enc", peer.encryptionPublicKey)
+        assertEquals(5_000L, peer.firstSeenAt)
+        assertEquals(12_000L, peer.lastSeenAt)
+
+        repository.block("ama-id")
+        repository.recordSeen("ama-id", "Ama", seenAt = 20_000L)
+        // D-122: they were a contact, and that's remembered while blocked.
+        assertEquals(ContactStatus.BLOCKED_CONTACT, repository.contactStatus("ama-id"))
+    }
+
+    @Test
+    fun sendingAcceptsSomeoneButNeverUnblocksThem() = runTest {
+        repository.recordSeen("ama-id", "Ama", seenAt = 5_000L)
+        repository.recordSeen("kojo-id", "Kojo", seenAt = 5_000L)
+        repository.block("kojo-id")
+
+        repository.acceptOnSend("ama-id")
+        repository.acceptOnSend("kojo-id")
+
+        assertEquals(ContactStatus.ACCEPTED, repository.contactStatus("ama-id"))
+        assertEquals(ContactStatus.BLOCKED, repository.contactStatus("kojo-id"))
+    }
+
+    @Test
+    fun unblockingMakesThemARequestAgainNotAContact() = runTest {
+        repository.recordSeen("kojo-id", "Kojo", seenAt = 5_000L)
+        repository.block("kojo-id")
+
+        repository.unblock("kojo-id")
+
+        assertEquals(ContactStatus.NOT_ACCEPTED, repository.contactStatus("kojo-id"))
+    }
+
+    // D-122: Unblock puts someone back where they were.
+    @Test
+    fun unblockingAFormerContactMakesThemAContactAgain() = runTest {
+        repository.recordFromContactCard("ama-id", "Ama", "ama-enc")
+
+        repository.block("ama-id")
+        assertEquals(ContactStatus.BLOCKED_CONTACT, repository.contactStatus("ama-id"))
+        repository.block("ama-id")
+        assertEquals(ContactStatus.BLOCKED_CONTACT, repository.contactStatus("ama-id"))
+        repository.acceptOnSend("ama-id")
+        assertEquals(ContactStatus.BLOCKED_CONTACT, repository.contactStatus("ama-id"))
+
+        repository.unblock("ama-id")
+        assertEquals(ContactStatus.ACCEPTED, repository.contactStatus("ama-id"))
+    }
+
+    @Test
+    fun unblockingSomeoneNotBlockedChangesNothing() = runTest {
+        repository.recordSeen("ama-id", "Ama", seenAt = 5_000L)
+        repository.recordFromContactCard("kojo-id", "Kojo", "kojo-enc")
+
+        repository.unblock("ama-id")
+        repository.unblock("kojo-id")
+
+        assertEquals(ContactStatus.NOT_ACCEPTED, repository.contactStatus("ama-id"))
+        assertEquals(ContactStatus.ACCEPTED, repository.contactStatus("kojo-id"))
     }
 }

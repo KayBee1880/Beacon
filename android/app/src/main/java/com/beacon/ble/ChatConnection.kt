@@ -19,6 +19,7 @@ import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Identity
+import com.beacon.data.IncomingPolicy
 import com.beacon.data.Message
 import com.beacon.data.MessageRepository
 import com.beacon.data.MessageStatus
@@ -776,7 +777,10 @@ class ChatConnection(
         val plaintext = decryptOrNull(key, frame.payload) ?: return
         val (messageId, content) = ChatMessagePlaintext.decodeMessage(plaintext)
         scope.launch {
-            messageRepository.receiveIncoming(conversationId, messageId, content)
+            // D-120: the same rule as ChatGattServer: acked always, kept unless blocked.
+            if (IncomingPolicy.keepsMessages(peerRepository.contactStatus(peerPublicKey))) {
+                messageRepository.receiveIncoming(conversationId, messageId, content)
+            }
             val ackPayload = cryptoService.encrypt(key, ChatMessagePlaintext.encodeAck(messageId))
             enqueueWrite(PendingWrite.Ack(ChatFrame.EncryptedAck(ackPayload).encode()))
         }

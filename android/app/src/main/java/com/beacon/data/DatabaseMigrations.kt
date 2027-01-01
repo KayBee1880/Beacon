@@ -128,3 +128,14 @@ val MIGRATION_5_6 = object : Migration(5, 6) {
         db.execSQL("UPDATE conversation SET lastReadAt = lastMessageAt")
     }
 }
+
+// D-119: Peer.contactStatus, for message requests. Everyone this phone already has a
+// conversation with becomes a contact, so no chat moves to Requests on the upgrade; anyone
+// only ever seen nearby starts as not accepted. The DEFAULT matches the entity's
+// @ColumnInfo(defaultValue = "NOT_ACCEPTED").
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE peer ADD COLUMN contactStatus TEXT NOT NULL DEFAULT 'NOT_ACCEPTED'")
+        db.execSQL("UPDATE peer SET contactStatus = 'ACCEPTED' WHERE id IN (SELECT peerId FROM conversation)")
+    }
+}

@@ -15,7 +15,7 @@ import org.junit.runner.RunWith
  * version 5 database from that JSON, fills it the way a phone's would be, runs
  * MIGRATION_5_6, and has Room check the result against the version 6 entities. Plain
  * SQLite rather than SQLCipher: the migration's SQL is the same either way, and the
- * encrypted open path is covered by BeaconDatabaseTest.
+ * encrypted open path is covered by BeaconDatabaseTest. D-119 adds MIGRATION_6_7 the same way.
  */
 @RunWith(AndroidJUnit4::class)
 @MediumTest
@@ -51,6 +51,32 @@ class MigrationTest {
         migrated.query("SELECT COUNT(*) FROM message").use { cursor ->
             cursor.moveToFirst()
             assertEquals(1, cursor.getInt(0))
+        }
+        migrated.close()
+    }
+
+    // D-119: everyone with a conversation becomes a contact, so no chat moves to Requests
+    // on the upgrade; someone only seen nearby starts as not accepted.
+    @Test
+    fun migrate6To7MakesEveryoneWithAChatAContact() {
+        val name = "migration-test-7.db"
+        helper.createDatabase(name, 6).apply {
+            execSQL("INSERT INTO peer (id, displayName, firstSeenAt, lastSeenAt, encryptionPublicKey) VALUES ('peer-1', 'Ama', 1000, 2000, NULL)")
+            execSQL("INSERT INTO peer (id, displayName, firstSeenAt, lastSeenAt, encryptionPublicKey) VALUES ('peer-2', 'Kojo', 1000, 2000, NULL)")
+            execSQL("INSERT INTO conversation (id, peerId, createdAt, lastMessageAt, lastReadAt) VALUES ('chat-1', 'peer-1', 1000, 5000, 5000)")
+            close()
+        }
+
+        // Validates against the version 7 schema, including contactStatus's NOT NULL and default.
+        val migrated = helper.runMigrationsAndValidate(name, 7, true, MIGRATION_6_7)
+
+        migrated.query("SELECT id, contactStatus FROM peer ORDER BY id").use { cursor ->
+            cursor.moveToFirst()
+            assertEquals("peer-1", cursor.getString(0))
+            assertEquals("ACCEPTED", cursor.getString(1))
+            cursor.moveToNext()
+            assertEquals("peer-2", cursor.getString(0))
+            assertEquals("NOT_ACCEPTED", cursor.getString(1))
         }
         migrated.close()
     }

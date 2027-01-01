@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.beacon.ble.PeerDiscovery
 import com.beacon.data.Identity
+import com.beacon.data.isBlocked
 import com.beacon.data.Peer
 import com.beacon.data.PeerRepository
 import com.beacon.ui.Avatar
@@ -176,7 +177,8 @@ fun MeshScreen(
         }
         combine(peerRepository.observeAll(), peerDiscovery.rssiByPeerId, ticks) { allPeers, rssiByPeerId, _ ->
             val now = System.currentTimeMillis()
-            allPeers.map { peer ->
+            // D-121: someone blocked isn't shown on the map.
+            allPeers.filter { !it.contactStatus.isBlocked }.map { peer ->
                 val reachability = classifyReachability(peer, now)
                 // D-050: a signal only means something while they're in range.
                 val signal = rssiByPeerId[peer.id]?.takeIf { reachability == PeerReachability.DIRECT }?.let { bucketRssi(it) }

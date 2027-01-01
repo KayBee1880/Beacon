@@ -12,6 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.beacon.voice.isVoiceNote
+import com.beacon.data.ContactStatus
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Message
 import com.beacon.data.MessageRepository
@@ -75,8 +76,13 @@ class MessageNotifier(
         val conversation = conversationRepository.get(message.conversationId) ?: return
         val peer = peerRepository.get(conversation.peerId) ?: return
         val unread = messageRepository.getUnreadCount(conversation.id).coerceAtLeast(1)
+        // D-121: a message request names who it's from and nothing else: a stranger's
+        // words don't go on the screen until the person chooses to open them.
+        val isRequest = peer.contactStatus != ContactStatus.ACCEPTED
+        val title = if (isRequest) appContext.getString(R.string.notification_request_title) else peer.displayName
 
         val body = when {
+            isRequest -> appContext.getString(R.string.notification_request_text, peer.displayName)
             message.attachmentState == null -> message.content
             message.attachmentMimeType?.startsWith("image/") == true -> appContext.getString(R.string.notification_photo)
             message.isVoiceNote() -> appContext.getString(R.string.notification_voice_note)
@@ -106,7 +112,7 @@ class MessageNotifier(
 
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_beacon)
-            .setContentTitle(peer.displayName)
+            .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setSubText(if (unread > 1) appContext.resources.getQuantityString(R.plurals.notification_unread, unread, unread) else null)

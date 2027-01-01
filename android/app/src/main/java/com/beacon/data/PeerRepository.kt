@@ -28,9 +28,31 @@ class PeerRepository(private val peerDao: PeerDao) {
     // D-094: a contact added from a card (QR code or link), already signature-checked by
     // ContactCardCodec. Same row shape as a relay-known peer: known, never met, so it
     // reads as MESH_ONLY until the two phones actually meet over Bluetooth.
+    // D-119: adding someone's card is the plainest way of saying they're a contact, so it
+    // also makes them one, a blocked person included (adding them again is a choice).
     suspend fun recordFromContactCard(peerId: String, displayName: String, encryptionPublicKey: String) {
         recordKnownWithoutMeeting(peerId, displayName, encryptionPublicKey)
+        peerDao.setContactStatus(peerId, ContactStatus.ACCEPTED)
     }
+
+    // D-119: null for someone not on file, which IncomingPolicy treats as not accepted.
+    suspend fun contactStatus(peerId: String): ContactStatus? = peerDao.get(peerId)?.contactStatus
+
+    // D-121: the request's Accept button.
+    suspend fun accept(peerId: String) = peerDao.setContactStatus(peerId, ContactStatus.ACCEPTED)
+
+    // D-121: Block. Their conversation is deleted by the caller (MessageRepository.deleteConversation).
+    // D-122: BLOCKED_CONTACT for someone who was a contact, BLOCKED otherwise.
+    suspend fun block(peerId: String) = peerDao.block(peerId)
+
+    // D-122: back where they were: a former contact is a contact again and their messages
+    // go to Chats; someone blocked from a request is not accepted, so their next message is
+    // a request. What they sent while blocked was thrown away (D-120) and doesn't come back.
+    suspend fun unblock(peerId: String) = peerDao.unblock(peerId)
+
+    // D-119: this phone is sending them something, so they're a contact now. A blocked
+    // person stays blocked; the screens never offer to write to one.
+    suspend fun acceptOnSend(peerId: String) = peerDao.acceptIfNotAccepted(peerId)
 
     private suspend fun recordKnownWithoutMeeting(peerId: String, displayName: String, encryptionPublicKey: String?) {
         val existing = peerDao.get(peerId)
@@ -48,16 +70,17 @@ class PeerRepository(private val peerDao: PeerDao) {
             return
         }
         if (existing.encryptionPublicKey == null && encryptionPublicKey != null) {
-            peerDao.update(existing.copy(encryptionPublicKey = encryptionPublicKey))
+            peerDao.setEncryptionPublicKeyIfMissing(peerId, encryptionPublicKey)
         }
     }
 
     // D-075: a still-in-range peer seen again by advertisement only, with no new resolve:
     // only lastSeenAt moves. A no-op for a peer not on file, since only a full resolve
     // (recordSeen, below) may create a row.
+    // D-119: one statement, like the others here, so a sighting can't write back a stale
+    // copy of the row over an Accept or Block made a moment before.
     suspend fun markSeen(publicKey: String, seenAt: Long) {
-        val existing = peerDao.get(publicKey) ?: return
-        peerDao.update(existing.copy(lastSeenAt = seenAt))
+        peerDao.setLastSeen(publicKey, seenAt)
     }
 
     // encryptionPublicKey is already verified by the time this is called (D-030,
@@ -70,22 +93,22 @@ class PeerRepository(private val peerDao: PeerDao) {
         seenAt: Long,
         encryptionPublicKey: String? = null
     ) {
-        val existing = peerDao.get(publicKey)
-        save(
+        // D-076: update in place if the peer exists, insert otherwise. Never REPLACE, whose
+        // delete-then-insert cascades to the peer's conversation and messages, and never
+        // Room's @Upsert, which can't recognise SQLCipher's conflict exception (see PeerDao).
+        // D-119: the update names only the columns a sighting sets, in one statement, so
+        // firstSeenAt and contactStatus stay as they are; resolves come every few seconds
+        // while someone is nearby, and writing back a whole row read a moment earlier
+        // could undo an Accept or Block made in between.
+        if (peerDao.updateSeen(publicKey, displayName, seenAt, encryptionPublicKey) > 0) return
+        peerDao.insert(
             Peer(
                 id = publicKey,
                 displayName = displayName,
-                firstSeenAt = existing?.firstSeenAt ?: seenAt,
+                firstSeenAt = seenAt,
                 lastSeenAt = seenAt,
-                encryptionPublicKey = encryptionPublicKey ?: existing?.encryptionPublicKey
+                encryptionPublicKey = encryptionPublicKey
             )
         )
-    }
-
-    // D-076: update in place if the peer exists, insert otherwise. Never REPLACE, whose
-    // delete-then-insert cascades to the peer's conversation and messages, and never
-    // Room's @Upsert, which can't recognise SQLCipher's conflict exception (see PeerDao).
-    private suspend fun save(peer: Peer) {
-        if (peerDao.update(peer) == 0) peerDao.insert(peer)
     }
 }

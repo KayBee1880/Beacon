@@ -226,4 +226,38 @@
     <string name="add_error_malformed">This link is incomplete or damaged. Ask for it again.</string>
     <string name="add_error_signature">This card doesn\'t check out. It may have been changed, so it wasn\'t added.</string>
     <string name="add_error_own">That\'s your own contact card.</string>
+
+    <!-- D-121: message requests and blocking -->
+    <string name="notification_request_title">Message request</string>
+    <string name="notification_request_text">%1$s wants to message you</string>
+    <string name="requests_row_title">Message requests</string>
+    <string name="requests_row_more">%1$s and %2$d more</string>
+    <string name="requests_title">Message requests</string>
+    <string name="requests_explainer">From people who aren\'t in your contacts. They can\'t tell whether you\'ve opened their message. Accept to reply, or delete or block them.</string>
+    <string name="requests_empty_title">No requests</string>
+    <string name="requests_empty_body">When someone who isn\'t in your contacts writes to you, it waits here.</string>
+    <string name="request_bar_title">%1$s isn\'t in your contacts</string>
+    <string name="request_bar_id">Beacon ID %1$s</string>
+    <string name="request_bar_body">Accept to reply. Photos from them wait until you do.</string>
+    <string name="request_accept">Accept</string>
+    <string name="request_delete">Delete</string>
+    <string name="request_block">Block</string>
+    <string name="request_cancel">Cancel</string>
+    <string name="request_delete_confirm_title">Delete the request from %1$s?</string>
+    <string name="request_delete_confirm_body">Their messages are removed from this phone. They can still write to you again.</string>
+    <string name="request_block_confirm_title">Block %1$s?</string>
+    <string name="request_block_confirm_body">Their messages are removed, and anything they send from now on is quietly thrown away. They aren\'t told. You can unblock them from the You tab.</string>
+    <string name="blocked_title">Blocked people</string>
+    <string name="profile_blocked_body">People whose messages you don\'t get</string>
+    <string name="blocked_explainer">Messages from these people are thrown away without telling them, and don\'t come back if you unblock them. Unblocking puts someone back where they were: a contact\'s chat returns to Chats as it was, anyone else\'s next message arrives as a request.</string>
+    <string name="blocked_empty_title">Nobody blocked</string>
+    <string name="blocked_empty_body">To block someone, press and hold their name at the top of your chat with them, or use Block on a message request.</string>
+    <string name="blocked_unblock">Unblock</string>
+    <!-- D-122: the chat header's long press menu -->
+    <string name="chat_person_menu_label">Chat options</string>
+    <string name="chat_menu_delete">Delete chat</string>
+    <string name="chat_menu_block">Block %1$s</string>
+    <string name="chat_delete_confirm_title">Delete your chat with %1$s?</string>
+    <string name="chat_block_confirm_body">Anything they send from now on is quietly thrown away, and they aren\'t told. Your chat is kept, hidden, and comes back if you unblock them from the You tab.</string>
+    <string name="chat_delete_confirm_body">The messages and files in this chat are removed from this phone. %1$s stays in your contacts.</string>
 </resources>

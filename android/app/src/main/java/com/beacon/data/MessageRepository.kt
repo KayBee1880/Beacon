@@ -2,10 +2,12 @@ package com.beacon.data
 
 import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -59,7 +61,28 @@ class MessageRepository(
         )
         messageDao.insert(message)
         conversationDao.touch(conversationId, message.createdAt)
+        acceptRecipient(conversationId)
         return message
+    }
+
+    // D-119: writing to someone makes them a contact, so their replies land in Chats, not
+    // Requests. Text, photos, files and voice notes all come through createOutgoing or
+    // createOutgoingAttachment; resends don't, and don't need to.
+    private suspend fun acceptRecipient(conversationId: String) {
+        conversationDao.get(conversationId)?.let { peerRepository.acceptOnSend(it.peerId) }
+    }
+
+    // D-121: Delete or Block on a request. Files first (each attachment, and any half
+    // downloaded copy beside it), then the conversation, whose messages go with it.
+    suspend fun deleteConversation(conversationId: String) {
+        val paths = messageDao.getAttachmentPaths(conversationId)
+        withContext(Dispatchers.IO) {
+            paths.forEach { path ->
+                File(path).delete()
+                File(partialAttachmentPath(path)).delete()
+            }
+        }
+        conversationDao.delete(conversationId)
     }
 
     // messageId here is the sender's original client-generated id, decrypted off the
@@ -127,6 +150,7 @@ class MessageRepository(
         )
         messageDao.insert(message)
         conversationDao.touch(conversationId, message.createdAt)
+        acceptRecipient(conversationId)
         return message
     }
 

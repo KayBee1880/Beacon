@@ -72,6 +72,9 @@ class FakeMessageDao : MessageDao {
     override suspend fun getExistingIds(ids: List<String>): List<String> =
         stored.filter { it.id in ids }.map { it.id }
 
+    override suspend fun getAttachmentPaths(conversationId: String): List<String> =
+        stored.filter { it.conversationId == conversationId }.mapNotNull { it.attachmentLocalPath }
+
     override suspend fun getStatusCounts(): List<MessageStatusCount> =
         stored.groupingBy { it.status }.eachCount().map { (status, count) -> MessageStatusCount(status, count) }
 
@@ -146,6 +149,15 @@ class FakeConversationDao : ConversationDao {
         val index = stored.indexOfFirst { it.id == conversationId }
         if (index >= 0) stored[index] = stored[index].copy(lastReadAt = maxOf(stored[index].lastReadAt, timestamp))
     }
+
+    // D-121: the real DELETE cascades to the conversation's messages; a test that needs
+    // that points this at its FakeMessageDao.
+    var onDelete: (conversationId: String) -> Unit = {}
+
+    override suspend fun delete(conversationId: String) {
+        stored.removeAll { it.id == conversationId }
+        onDelete(conversationId)
+    }
 }
 
 class FakePeerDao : PeerDao {
@@ -166,6 +178,56 @@ class FakePeerDao : PeerDao {
     override fun observeAll(): Flow<List<Peer>> = MutableStateFlow(stored.sortedByDescending { it.lastSeenAt })
 
     override suspend fun get(peerId: String): Peer? = stored.firstOrNull { it.id == peerId }
+
+    // D-119: the single-column updates PeerRepository now uses, with the same WHERE clauses.
+    private fun change(peerId: String, transform: (Peer) -> Peer?): Int {
+        val index = stored.indexOfFirst { it.id == peerId }
+        if (index == -1) return 0
+        val changed = transform(stored[index]) ?: return 0
+        stored[index] = changed
+        return 1
+    }
+
+    override suspend fun updateSeen(peerId: String, displayName: String, seenAt: Long, encryptionPublicKey: String?): Int =
+        change(peerId) { it.copy(displayName = displayName, lastSeenAt = seenAt, encryptionPublicKey = encryptionPublicKey ?: it.encryptionPublicKey) }
+
+    override suspend fun setLastSeen(peerId: String, seenAt: Long) {
+        change(peerId) { it.copy(lastSeenAt = seenAt) }
+    }
+
+    override suspend fun setEncryptionPublicKeyIfMissing(peerId: String, encryptionPublicKey: String) {
+        change(peerId) { if (it.encryptionPublicKey == null) it.copy(encryptionPublicKey = encryptionPublicKey) else null }
+    }
+
+    override suspend fun setContactStatus(peerId: String, status: ContactStatus) {
+        change(peerId) { it.copy(contactStatus = status) }
+    }
+
+    override suspend fun block(peerId: String, accepted: ContactStatus, blocked: ContactStatus, blockedContact: ContactStatus) {
+        change(peerId) {
+            it.copy(contactStatus = if (it.contactStatus == accepted || it.contactStatus == blockedContact) blockedContact else blocked)
+        }
+    }
+
+    override suspend fun unblock(
+        peerId: String,
+        accepted: ContactStatus,
+        notAccepted: ContactStatus,
+        blocked: ContactStatus,
+        blockedContact: ContactStatus
+    ) {
+        change(peerId) {
+            when (it.contactStatus) {
+                blockedContact -> it.copy(contactStatus = accepted)
+                blocked -> it.copy(contactStatus = notAccepted)
+                else -> null
+            }
+        }
+    }
+
+    override suspend fun acceptIfNotAccepted(peerId: String, accepted: ContactStatus, notAccepted: ContactStatus) {
+        change(peerId) { if (it.contactStatus == notAccepted) it.copy(contactStatus = accepted) else null }
+    }
 }
 
 class FakeIdentityDao : IdentityDao {

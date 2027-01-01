@@ -36,4 +36,9 @@ interface ConversationDao {
     // older time can't make already seen messages unread again.
     @Query("UPDATE conversation SET lastReadAt = MAX(lastReadAt, :timestamp) WHERE id = :conversationId")
     suspend fun markRead(conversationId: String, timestamp: Long)
+
+    // D-121: Delete or Block on a request. The conversation's messages go with it
+    // (Message's ON DELETE CASCADE); its files are removed first by MessageRepository.
+    @Query("DELETE FROM conversation WHERE id = :conversationId")
+    suspend fun delete(conversationId: String)
 }

@@ -94,6 +94,8 @@ object BeaconIcons {
     val Pause by lazy { stroke("Pause", "M9 5.5v13M15 5.5v13", width = 2.6f) }
     val Trash by lazy { stroke("Trash", "M4 7h16M10 11v6M14 11v6", "M6 7l1 13h10l1-13M9 7V4h6v3") }
     val ChevronUp by lazy { stroke("ChevronUp", "M6 15l6-6 6 6") }
+    // D-121: a circle with a slash, for Block and the Blocked people list.
+    val Block by lazy { stroke("Block", "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0z", "M5.6 5.6l12.8 12.8") }
     val Copy by lazy { stroke("Copy", "M10 9h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z", "M5 15V5a1 1 0 0 1 1-1h10") }
 }
 

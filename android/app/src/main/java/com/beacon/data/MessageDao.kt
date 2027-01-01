@@ -95,6 +95,11 @@ interface MessageDao {
     @Query("SELECT id FROM message WHERE id IN (:ids)")
     suspend fun getExistingIds(ids: List<String>): List<String>
 
+    // D-121: where this conversation's photos, files and voice notes are on this phone,
+    // so deleting it can remove them too.
+    @Query("SELECT attachmentLocalPath FROM message WHERE conversationId = :conversationId AND attachmentLocalPath IS NOT NULL")
+    suspend fun getAttachmentPaths(conversationId: String): List<String>
+
     // Milestone 10 (D-053): one-shot, not a Flow, DiagnosticsScreen re-reads it on demand
     // rather than staying subscribed to every message write in the whole app.
     @Query("SELECT status, COUNT(*) as count FROM message GROUP BY status")

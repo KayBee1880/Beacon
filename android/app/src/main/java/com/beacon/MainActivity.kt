@@ -254,6 +254,9 @@ private fun BeaconApp(
     var showDiagnostics by remember { mutableStateOf(false) }
     var showShareContact by remember { mutableStateOf(false) }
     var showAddContact by remember { mutableStateOf(false) }
+    // D-121: the Requests list (from Chats) and the Blocked list (from You).
+    var showRequests by remember { mutableStateOf(false) }
+    var showBlocked by remember { mutableStateOf(false) }
     var addContactLink by remember { mutableStateOf<String?>(null) }
 
     // D-094: only once there's an identity and Bluetooth is granted (the gates above), so
@@ -275,6 +278,7 @@ private fun BeaconApp(
         addContactLink = null
         showShareContact = false
         showDiagnostics = false
+        showBlocked = false
         topLevelTab = TopLevelTab.CHATS
         selectedPeer = opened
     }
@@ -328,6 +332,27 @@ private fun BeaconApp(
         return
     }
 
+    // D-121: after the chat, so a request opened from here returns here on Back.
+    if (showRequests) {
+        BackHandler { showRequests = false }
+        MessageRequestsScreen(
+            conversationRepository = conversationRepository,
+            messageRepository = messageRepository,
+            peerRepository = peerRepository,
+            unreadByConversation = unreadByConversation,
+            onPeerSelected = { selectedPeer = it },
+            onBack = { showRequests = false },
+            messageNotifier = messageNotifier
+        )
+        return
+    }
+
+    if (showBlocked) {
+        BackHandler { showBlocked = false }
+        BlockedScreen(peerRepository = peerRepository, onBack = { showBlocked = false })
+        return
+    }
+
     if (showShareContact) {
         BackHandler { showShareContact = false }
         ShareContactScreen(identity = currentIdentity, onBack = { showShareContact = false })
@@ -360,7 +385,9 @@ private fun BeaconApp(
                     peerDiscovery = peerDiscovery,
                     unreadByConversation = unreadByConversation,
                     onPeerSelected = { selectedPeer = it },
-                    onAddContact = { showAddContact = true }
+                    onAddContact = { showAddContact = true },
+                    onOpenRequests = { showRequests = true },
+                    messageNotifier = messageNotifier
                 )
                 TopLevelTab.MESH -> MeshScreen(
                     identity = currentIdentity,
@@ -379,6 +406,7 @@ private fun BeaconApp(
                     shareTyping = shareTyping,
                     onShareTyping = onShareTyping,
                     onShareContact = { showShareContact = true },
+                    onBlocked = { showBlocked = true },
                     onDiagnostics = { showDiagnostics = true }
                 )
             }

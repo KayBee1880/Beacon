@@ -5,7 +5,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +36,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,7 +46,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -54,14 +59,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.beacon.ble.PeerDiscovery
+import com.beacon.data.ContactStatus
+import com.beacon.data.isBlocked
 import com.beacon.data.Conversation
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Message
 import com.beacon.data.MessageDirection
 import com.beacon.data.MessageRepository
+import com.beacon.data.IncomingPolicy
 import com.beacon.data.Peer
 import com.beacon.data.PeerRepository
 import com.beacon.ui.Avatar
+import com.beacon.ui.BackHeader
 import com.beacon.ui.AvatarRing
 import com.beacon.ui.BeaconColors
 import com.beacon.ui.BeaconIcons
@@ -75,7 +84,9 @@ import com.beacon.ui.formatListTime
 import com.beacon.voice.isVoiceNote
 import com.beacon.ble.ChatActivity
 import com.beacon.ble.PeerActivity
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 
 private data class ChatRowState(
     val conversation: Conversation,
@@ -104,39 +115,33 @@ fun ConversationsScreen(
     // this list and the Chats tab's badge).
     unreadByConversation: Map<String, Int>,
     onPeerSelected: (Peer) -> Unit,
-    onAddContact: () -> Unit
+    onAddContact: () -> Unit,
+    // D-121: the "Message requests" row at the top of the list.
+    onOpenRequests: () -> Unit,
+    // D-122: a row's long press menu removes a chat's notification too.
+    messageNotifier: MessageNotifier
 ) {
+    val removal = rememberChatRemoval(peerRepository, conversationRepository, messageRepository, messageNotifier)
     // D-118: who is typing or recording to this phone right now.
     val activityByPeer by PeerActivity.tracker.activity.collectAsState()
     val aroundYou by remember(peerRepository, peerDiscovery) {
         combine(peerRepository.observeAll(), peerDiscovery.rssiByPeerId) { peers, rssiByPeerId ->
             val now = System.currentTimeMillis()
             peers
+                // D-121: someone blocked isn't shown as around you.
+                .filter { !it.contactStatus.isBlocked }
                 .filter { classifyReachability(it, now) == PeerReachability.DIRECT }
                 .map { peer -> AroundYouPeer(peer, bucketRssi(rssiByPeerId[peer.id] ?: Int.MIN_VALUE)) }
                 .sortedBy { it.signal.ordinal }
         }
     }.collectAsState(initial = emptyList())
 
-    val rows by remember(conversationRepository, peerRepository, messageRepository) {
-        combine(
-            conversationRepository.observeAll(),
-            peerRepository.observeAll(),
-            messageRepository.observeLatestByConversation()
-        ) { conversations, peers, latestByConversation ->
-            val now = System.currentTimeMillis()
-            val peersById = peers.associateBy { it.id }
-            // mapNotNull, not a forced lookup: the FK cascade (Conversation -> Peer,
-            // ON DELETE CASCADE) means a Conversation should never outlive its Peer row,
-            // but these are independent Flows that don't emit in lockstep, so a brief
-            // inconsistency between them costs nothing to guard against.
-            conversations.mapNotNull { conversation ->
-                peersById[conversation.peerId]?.let { peer ->
-                    ChatRowState(conversation, peer, latestByConversation[conversation.id], classifyReachability(peer, now))
-                }
-            }
-        }
+    val allRows by remember(conversationRepository, peerRepository, messageRepository) {
+        chatRowsFlow(conversationRepository, peerRepository, messageRepository)
     }.collectAsState(initial = emptyList())
+    // D-121: someone who isn't a contact and has written goes under Requests instead.
+    val rows = allRows.filter { IncomingPolicy.showsInChats(it.peer.contactStatus, it.latest != null) }
+    val requestRows = allRows.filter { IncomingPolicy.isMessageRequest(it.peer.contactStatus, it.latest != null) }
 
     var filter by rememberSaveable { mutableStateOf(ChatFilter.ALL) }
     val visibleRows = when (filter) {
@@ -179,6 +184,16 @@ fun ConversationsScreen(
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+        if (requestRows.isNotEmpty()) {
+            item(key = "requests") {
+                RequestsRow(
+                    requestRows,
+                    unread = requestRows.sumOf { unreadByConversation[it.conversation.id] ?: 0 },
+                    onClick = onOpenRequests
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
         if (visibleRows.isEmpty()) {
             item(key = "empty") {
                 if (rows.isEmpty()) {
@@ -200,9 +215,171 @@ fun ConversationsScreen(
                 ChatRow(
                     row,
                     unread = unreadByConversation[row.conversation.id] ?: 0,
-                    activity = activityByPeer[row.peer.id],
-                    onClick = { onPeerSelected(row.peer) }
+                    // D-120: only a contact's typing is shown.
+                    activity = activityByPeer[row.peer.id]?.takeIf { IncomingPolicy.showsActivity(row.peer.contactStatus) },
+                    onClick = { onPeerSelected(row.peer) },
+                    onRemove = { action -> removal.ask(row, action) }
                 )
+            }
+        }
+    }
+}
+
+// D-122: what a row's long press menu is asking to be confirmed, and the dialog for it,
+// shared by the chat list and the Requests screen. The removal itself is the chat's own
+// (removeChat): block first if asked, then the conversation and its files.
+private class ChatRemovalState {
+    var pending by mutableStateOf<Pair<ChatRowState, RequestAction>?>(null)
+    fun ask(row: ChatRowState, action: RequestAction) {
+        pending = row to action
+    }
+}
+
+@Composable
+private fun rememberChatRemoval(
+    peerRepository: PeerRepository,
+    conversationRepository: ConversationRepository,
+    messageRepository: MessageRepository,
+    messageNotifier: MessageNotifier
+): ChatRemovalState {
+    val state = remember { ChatRemovalState() }
+    val scope = rememberCoroutineScope()
+    state.pending?.let { (row, action) ->
+        RequestActionDialog(
+            action = action,
+            name = row.peer.displayName,
+            isContact = row.peer.contactStatus == ContactStatus.ACCEPTED,
+            onConfirm = {
+                state.pending = null
+                scope.launch {
+                    removeChat(
+                        peerRepository,
+                        conversationRepository,
+                        messageRepository,
+                        messageNotifier,
+                        row.peer.id,
+                        row.conversation.id,
+                        block = action == RequestAction.BLOCK
+                    )
+                }
+            },
+            onDismiss = { state.pending = null }
+        )
+    }
+    return state
+}
+
+// Every conversation with its person and newest message, newest first.
+private fun chatRowsFlow(
+    conversationRepository: ConversationRepository,
+    peerRepository: PeerRepository,
+    messageRepository: MessageRepository
+): Flow<List<ChatRowState>> =
+    combine(
+        conversationRepository.observeAll(),
+        peerRepository.observeAll(),
+        messageRepository.observeLatestByConversation()
+    ) { conversations, peers, latestByConversation ->
+        val now = System.currentTimeMillis()
+        val peersById = peers.associateBy { it.id }
+        // mapNotNull, not a forced lookup: the FK cascade (Conversation -> Peer,
+        // ON DELETE CASCADE) means a Conversation should never outlive its Peer row,
+        // but these are independent Flows that don't emit in lockstep, so a brief
+        // inconsistency between them costs nothing to guard against.
+        conversations.mapNotNull { conversation ->
+            peersById[conversation.peerId]?.let { peer ->
+                ChatRowState(conversation, peer, latestByConversation[conversation.id], classifyReachability(peer, now))
+            }
+        }
+    }
+
+// D-121: one row above the chats while anyone is waiting: who, and how many unread.
+@Composable
+private fun RequestsRow(requests: List<ChatRowState>, unread: Int, onClick: () -> Unit) {
+    val names = requests.take(3).joinToString(", ") { it.peer.displayName }
+    val subtitle = if (requests.size > 3) stringResource(R.string.requests_row_more, names, requests.size - 3) else names
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(54.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(BeaconIcons.AddPerson, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(24.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                stringResource(R.string.requests_row_title),
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                maxLines = 1
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (unread > 0) {
+            Spacer(Modifier.width(8.dp))
+            UnreadBadge(unread)
+        }
+        Spacer(Modifier.width(4.dp))
+        Icon(BeaconIcons.Chevron, contentDescription = null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(20.dp))
+    }
+}
+
+// D-121: messages from people who aren't contacts yet. Opening one shows the chat with
+// Accept, Delete and Block in place of the message box (ChatScreen's RequestBar).
+@Composable
+fun MessageRequestsScreen(
+    conversationRepository: ConversationRepository,
+    messageRepository: MessageRepository,
+    peerRepository: PeerRepository,
+    unreadByConversation: Map<String, Int>,
+    onPeerSelected: (Peer) -> Unit,
+    onBack: () -> Unit,
+    messageNotifier: MessageNotifier
+) {
+    val removal = rememberChatRemoval(peerRepository, conversationRepository, messageRepository, messageNotifier)
+    val allRows by remember(conversationRepository, peerRepository, messageRepository) {
+        chatRowsFlow(conversationRepository, peerRepository, messageRepository)
+    }.collectAsState(initial = emptyList())
+    val requestRows = allRows.filter { IncomingPolicy.isMessageRequest(it.peer.contactStatus, it.latest != null) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        BackHeader(title = stringResource(R.string.requests_title), onBack = onBack)
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            item(key = "explainer") {
+                Text(
+                    stringResource(R.string.requests_explainer),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+                )
+            }
+            if (requestRows.isEmpty()) {
+                item(key = "empty") {
+                    EmptyState(
+                        icon = BeaconIcons.AddPerson,
+                        title = stringResource(R.string.requests_empty_title),
+                        body = stringResource(R.string.requests_empty_body)
+                    )
+                }
+            } else {
+                items(requestRows, key = { it.conversation.id }) { row ->
+                    ChatRow(
+                        row,
+                        unread = unreadByConversation[row.conversation.id] ?: 0,
+                        activity = null,
+                        onClick = { onPeerSelected(row.peer) },
+                        onRemove = { action -> removal.ask(row, action) }
+                    )
+                }
             }
         }
     }
@@ -305,67 +482,98 @@ private fun LookingForPeople() {
     }
 }
 
+// D-122: a tap opens the chat; a long press opens the same Delete chat and Block menu as
+// a long press on the person in their chat.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChatRow(row: ChatRowState, unread: Int, activity: ChatActivity?, onClick: () -> Unit) {
+private fun ChatRow(
+    row: ChatRowState,
+    unread: Int,
+    activity: ChatActivity?,
+    onClick: () -> Unit,
+    onRemove: (RequestAction) -> Unit
+) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    var menuOpen by remember { mutableStateOf(false) }
     val inRange = row.reachability == PeerReachability.DIRECT
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box {
-            Avatar(row.peer.id, row.peer.displayName, size = 54.dp)
-            if (inRange) {
-                PresenceDot(
-                    color = BeaconColors.Online,
-                    outline = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.align(Alignment.BottomEnd)
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menuOpen = true
+                    },
+                    onLongClickLabel = stringResource(R.string.chat_person_menu_label)
                 )
-            }
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    row.peer.displayName,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                // D-111: the time turns to the accent color while there's something unread.
-                Text(
-                    formatListTime(context, row.conversation.lastMessageAt),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (unread > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Spacer(Modifier.height(3.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (row.reachability == PeerReachability.MESH_ONLY) {
-                    Tag(stringResource(R.string.chats_tag_via_mesh))
-                    Spacer(Modifier.width(6.dp))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box {
+                Avatar(row.peer.id, row.peer.displayName, size = 54.dp)
+                if (inRange) {
+                    PresenceDot(
+                        color = BeaconColors.Online,
+                        outline = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    )
                 }
-                Box(modifier = Modifier.weight(1f)) {
-                    // D-118: while they're typing or recording, that replaces the preview.
-                    if (activity != null) {
-                        Text(
-                            activityStatusText(activity),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1
-                        )
-                    } else {
-                        PreviewLine(row.latest, unread = unread > 0)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        row.peer.displayName,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    // D-111: the time turns to the accent color while there's something unread.
+                    Text(
+                        formatListTime(context, row.conversation.lastMessageAt),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (unread > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (row.reachability == PeerReachability.MESH_ONLY) {
+                        Tag(stringResource(R.string.chats_tag_via_mesh))
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        // D-118: while they're typing or recording, that replaces the preview.
+                        if (activity != null) {
+                            Text(
+                                activityStatusText(activity),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        } else {
+                            PreviewLine(row.latest, unread = unread > 0)
+                        }
+                    }
+                    if (unread > 0) {
+                        Spacer(Modifier.width(8.dp))
+                        UnreadBadge(unread)
                     }
                 }
-                if (unread > 0) {
-                    Spacer(Modifier.width(8.dp))
-                    UnreadBadge(unread)
-                }
             }
         }
+        ChatOptionsMenu(
+            expanded = menuOpen,
+            onDismiss = { menuOpen = false },
+            name = row.peer.displayName,
+            canBlock = !row.peer.contactStatus.isBlocked,
+            onDeleteChat = { onRemove(RequestAction.DELETE) },
+            onBlock = { onRemove(RequestAction.BLOCK) }
+        )
     }
 }
 

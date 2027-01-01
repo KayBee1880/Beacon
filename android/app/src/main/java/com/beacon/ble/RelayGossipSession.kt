@@ -5,6 +5,7 @@ import com.beacon.crypto.ChatMessagePlaintext
 import com.beacon.crypto.CryptoService
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Identity
+import com.beacon.data.IncomingPolicy
 import com.beacon.data.MessageRepository
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelope
@@ -140,15 +141,21 @@ class RelayGossipSession(
             originEncryptionPublicKey?.let { cryptoService.encodePublicKey(it) }
         )
         val (messageId, content) = ChatMessagePlaintext.decodeMessage(plaintext)
-        val conversation = conversationRepository.getOrCreate(envelope.originSenderId)
-        // Milestone 12 (D-061): null means this was a duplicate delivery (an earlier
-        // arrival already acked it), only a genuinely new delivery gets a fresh ack.
-        val delivered = messageRepository.receiveIncoming(conversation.id, messageId, content) ?: return
+        // D-120: from someone blocked, nothing is kept, but the ack still goes back, so
+        // their phone sees two ticks like any other and stops offering it. Not keeping it
+        // means a second copy is acked again; that only happens when one arrives, and
+        // the sender drops its own copy at the first ack (D-095).
+        if (IncomingPolicy.keepsMessages(peerRepository.contactStatus(envelope.originSenderId))) {
+            val conversation = conversationRepository.getOrCreate(envelope.originSenderId)
+            // Milestone 12 (D-061): null means this was a duplicate delivery (an earlier
+            // arrival already acked it), only a genuinely new delivery gets a fresh ack.
+            messageRepository.receiveIncoming(conversation.id, messageId, content) ?: return
+        }
         if (originEncryptionPublicKey == null) {
             BeaconLog.w(TAG, "Origin encryption key signature verification failed, dropping ack")
             return
         }
-        val ack = buildAckEnvelope(envelope, originEncryptionPublicKey, delivered.id)
+        val ack = buildAckEnvelope(envelope, originEncryptionPublicKey, messageId)
         relayEnvelopeRepository.store(ack)
         // D-101: offer the ack straight back on this same connection. Inventory is only
         // announced once, when the connection opens, so before this the ack waited for

@@ -9,6 +9,7 @@ import com.beacon.data.AttachmentState
 import com.beacon.data.Message
 import com.beacon.data.ConversationRepository
 import com.beacon.data.Identity
+import com.beacon.data.IncomingPolicy
 import com.beacon.data.MessageRepository
 import com.beacon.data.PeerRepository
 import com.beacon.data.RelayEnvelopeRepository
@@ -167,8 +168,13 @@ class ChatGattServer(
         peerActivity.clear(session.peerPublicKey)
 
         scope.launch {
-            val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
-            messageRepository.receiveIncoming(conversation.id, messageId, content)
+            // D-120: a blocked person's message is acked but not kept, so their phone sees
+            // two ticks like any other and stops resending. Anyone else's is kept; one from
+            // someone not yet accepted shows under Requests.
+            if (IncomingPolicy.keepsMessages(peerRepository.contactStatus(session.peerPublicKey))) {
+                val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
+                messageRepository.receiveIncoming(conversation.id, messageId, content)
+            }
 
             val ackPayload = cryptoService.encrypt(session.sessionKey, ChatMessagePlaintext.encodeAck(messageId))
             sendToDevice(device, ChatFrame.EncryptedAck(ackPayload).encode())
@@ -192,6 +198,16 @@ class ChatGattServer(
         }
 
         scope.launch {
+            // D-120: photos and files only from a contact. Declined the same way as when
+            // busy, so the sender can't tell which; after an Accept its open chat offers
+            // the photo again (D-102).
+            if (!IncomingPolicy.acceptsAttachments(peerRepository.contactStatus(session.peerPublicKey))) {
+                BeaconLog.d(TAG, "Declining an attachment offer from someone who isn't a contact")
+                val declined = AttachmentResponse(offer.messageId, false, null)
+                val declinedPayload = cryptoService.encrypt(session.sessionKey, AttachmentFramePlaintext.encodeResponse(declined))
+                sendToDevice(device, ChatFrame.EncryptedAttachmentResponse(declinedPayload).encode())
+                return@launch
+            }
             // D-103: one Wi-Fi Direct transfer at a time on this phone. Busy (a photo of
             // our own going out, or another arriving): say no at once, without adding a
             // row or touching the group that's up. The sender's open chat offers it again.
@@ -301,7 +317,10 @@ class ChatGattServer(
         }
     }
 
-    private suspend fun addVoiceNoteRow(device: BluetoothDevice, session: Session, start: VoiceNoteStart): Message {
+    // Null for a blocked person (D-120): the note is still taken in and acked once it's
+    // all here (finishVoiceNote), but never stored.
+    private suspend fun addVoiceNoteRow(device: BluetoothDevice, session: Session, start: VoiceNoteStart): Message? {
+        if (!IncomingPolicy.keepsMessages(peerRepository.contactStatus(session.peerPublicKey))) return null
         val conversation = conversationRepository.getOrCreate(session.peerPublicKey)
         val message = messageRepository.receiveIncomingAttachmentOffer(
             conversationId = conversation.id,
@@ -356,8 +375,12 @@ class ChatGattServer(
         complete: VoiceNoteAssembler.Outcome.Complete,
         row: Deferred<Message?>?
     ) {
-        row?.await()
-        val message = messageRepository.getById(complete.start.messageId) ?: return
+        val added = row?.await()
+        val message = messageRepository.getById(complete.start.messageId) ?: run {
+            // D-120: no row because they're blocked: ack it, keep nothing.
+            if (row != null && added == null) sendAck(device, session, complete.start.messageId)
+            return
+        }
         if (message.attachmentState != AttachmentState.RECEIVED) {
             val destinationFile = File(message.attachmentLocalPath ?: return)
             val saved = withContext(Dispatchers.IO) {

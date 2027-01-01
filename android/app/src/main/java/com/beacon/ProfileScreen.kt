@@ -59,6 +59,8 @@ fun ProfileScreen(
     shareTyping: Boolean,
     onShareTyping: (Boolean) -> Unit,
     onShareContact: () -> Unit,
+    // D-121: the Blocked people list.
+    onBlocked: () -> Unit,
     onDiagnostics: () -> Unit
 ) {
     Column(
@@ -164,6 +166,13 @@ fun ProfileScreen(
                 title = stringResource(R.string.profile_share_title),
                 subtitle = stringResource(R.string.profile_share_body),
                 onClick = onShareContact
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 70.dp))
+            NavigationRow(
+                icon = BeaconIcons.Block,
+                title = stringResource(R.string.blocked_title),
+                subtitle = stringResource(R.string.profile_blocked_body),
+                onClick = onBlocked
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(start = 70.dp))
             NavigationRow(

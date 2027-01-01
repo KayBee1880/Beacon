@@ -29,4 +29,11 @@ class Converters {
 
     @TypeConverter
     fun toRelayEnvelopeKind(value: String): RelayEnvelopeKind = RelayEnvelopeKind.valueOf(value)
+
+    // D-119: stored by name, like the others; MIGRATION_6_7's default is the same name.
+    @TypeConverter
+    fun fromContactStatus(value: ContactStatus): String = value.name
+
+    @TypeConverter
+    fun toContactStatus(value: String): ContactStatus = ContactStatus.valueOf(value)
 }

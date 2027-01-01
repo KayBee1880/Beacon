@@ -55,10 +55,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -96,6 +99,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -122,7 +126,10 @@ import com.beacon.ble.sha256
 import com.beacon.contact.ContactCardCodec
 import com.beacon.data.AttachmentState
 import com.beacon.data.ConversationRepository
+import com.beacon.data.ContactStatus
 import com.beacon.data.Identity
+import com.beacon.data.isBlocked
+import com.beacon.data.IncomingPolicy
 import com.beacon.data.Message
 import com.beacon.data.MessageDirection
 import com.beacon.data.MessageRepository
@@ -135,6 +142,7 @@ import com.beacon.ui.BackButton
 import com.beacon.ui.BeaconColors
 import com.beacon.ui.BeaconIcons
 import com.beacon.ui.RingedAvatar
+import com.beacon.ui.beaconIdOf
 import com.beacon.ui.formatDayLabel
 import com.beacon.ui.formatTime
 import com.beacon.ui.localDateOf
@@ -509,9 +517,27 @@ fun ChatScreen(
     // D-095: whether text can go through the mesh when there's no live connection, which
     // needs this peer's encryption key on file. Observed rather than read once: the key
     // can arrive while the chat is open (the peer resolves, or messages us via the mesh).
-    val meshAvailable by remember(peer.id, peerRepository) {
-        peerRepository.observeAll().map { peers -> peers.firstOrNull { it.id == peer.id }?.encryptionPublicKey != null }
-    }.collectAsState(initial = peer.encryptionPublicKey != null)
+    // D-121: the row as it is now, also for whether they're a contact, which can change
+    // while the chat is open (Accept, or a card added on the other screen).
+    val livePeer by remember(peer.id, peerRepository) {
+        peerRepository.observeAll().map { peers -> peers.firstOrNull { it.id == peer.id } ?: peer }.distinctUntilChanged()
+    }.collectAsState(initial = peer)
+    val meshAvailable = livePeer.encryptionPublicKey != null
+    // D-121: someone who isn't a contact has written: Accept, Delete and Block take the
+    // message box's place until one is chosen. Writing first yourself makes them a
+    // contact, so an empty chat with someone nearby still shows the box.
+    val isRequest = IncomingPolicy.isMessageRequest(
+        livePeer.contactStatus,
+        hasMessages = messages.any { it.direction == MessageDirection.INCOMING }
+    )
+    var pendingRequestAction by remember(peer.id) { mutableStateOf<RequestAction?>(null) }
+    val removeConversation: (block: Boolean) -> Unit = { block ->
+        val id = conversationId
+        scope.launch {
+            removeChat(peerRepository, conversationRepository, messageRepository, messageNotifier, peer.id, id, block)
+            onBack()
+        }
+    }
     val connected = connectionState == ChatConnectionState.READY
     val outOfRange = !connected && (findingPeer || connectionState.isFinished() || retryPhase != RetryPhase.NONE)
     val chatItems = remember(messages) { buildChatItems(messages) }
@@ -540,7 +566,8 @@ fun ChatScreen(
         if (lastVisible >= layout.totalItemsCount - 2) listState.animateScrollToItem(layout.totalItemsCount - 1)
     }
 
-    val currentPeerActivity = peerActivity
+    // D-120: only a contact's typing is shown.
+    val currentPeerActivity = peerActivity?.takeIf { IncomingPolicy.showsActivity(livePeer.contactStatus) }
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant)) {
         ChatHeader(
             peer = peer,
@@ -557,7 +584,11 @@ fun ChatScreen(
             },
             showRetry = retryPhase == RetryPhase.GAVE_UP,
             onRetry = { retryRequest++ },
-            onBack = onBack
+            onBack = onBack,
+            // D-122: a long press on them opens Delete chat and Block. Both ask first.
+            canBlock = !livePeer.contactStatus.isBlocked,
+            onDeleteChat = { pendingRequestAction = RequestAction.DELETE },
+            onBlock = { pendingRequestAction = RequestAction.BLOCK }
         )
 
         LazyColumn(
@@ -589,7 +620,14 @@ fun ChatScreen(
             }
         }
 
-        MessageInput(
+        if (isRequest) {
+            RequestBar(
+                peer = livePeer,
+                onAccept = { scope.launch { peerRepository.accept(peer.id) } },
+                onDelete = { pendingRequestAction = RequestAction.DELETE },
+                onBlock = { pendingRequestAction = RequestAction.BLOCK }
+            )
+        } else MessageInput(
             textEnabled = connected || meshAvailable,
             // D-110: a photo can be picked at any time; without a connection it waits.
             attachEnabled = conversationId != null,
@@ -627,6 +665,66 @@ fun ChatScreen(
             }
         )
     }
+
+    pendingRequestAction?.let { action ->
+        RequestActionDialog(
+            action = action,
+            name = livePeer.displayName,
+            isContact = livePeer.contactStatus == ContactStatus.ACCEPTED,
+            onConfirm = {
+                pendingRequestAction = null
+                removeConversation(action == RequestAction.BLOCK)
+            },
+            onDismiss = { pendingRequestAction = null }
+        )
+    }
+}
+
+// D-121: in place of the message box while a chat is a message request.
+@Composable
+private fun RequestBar(peer: Peer, onAccept: () -> Unit, onDelete: () -> Unit, onBlock: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Text(
+            stringResource(R.string.request_bar_title, peer.displayName),
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold)
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            stringResource(R.string.request_bar_id, beaconIdOf(peer.id)),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            stringResource(R.string.request_bar_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onBlock,
+                shape = RoundedCornerShape(22.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.weight(1f)
+            ) { Text(stringResource(R.string.request_block)) }
+            OutlinedButton(
+                onClick = onDelete,
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text(stringResource(R.string.request_delete)) }
+            Button(
+                onClick = onAccept,
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.weight(1f)
+            ) { Text(stringResource(R.string.request_accept)) }
+        }
+    }
 }
 
 @Composable
@@ -637,34 +735,65 @@ private fun ChatHeader(
     statusColor: Color,
     showRetry: Boolean,
     onRetry: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    canBlock: Boolean,
+    onDeleteChat: () -> Unit,
+    onBlock: () -> Unit
 ) {
+    val haptics = LocalHapticFeedback.current
+    var menuOpen by remember { mutableStateOf(false) }
+    val menuLabel = stringResource(R.string.chat_person_menu_label)
+    val openMenu = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        menuOpen = true
+    }
     Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             BackButton(onBack)
-            RingedAvatar(peer.id, peer.displayName, size = 44.dp, ring = ring)
-            Spacer(Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    peer.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        statusText,
-                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+            // D-122: long press only, as the person asked; a tap does nothing. TalkBack
+            // offers the same menu as a long press action.
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .pointerInput(Unit) { detectTapGestures(onLongPress = { openMenu() }) }
+                        .semantics { onLongClick(label = menuLabel) { openMenu(); true } }
+                        .padding(end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RingedAvatar(peer.id, peer.displayName, size = 44.dp, ring = ring)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            peer.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                statusText,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
+                ChatOptionsMenu(
+                    expanded = menuOpen,
+                    onDismiss = { menuOpen = false },
+                    name = peer.displayName,
+                    canBlock = canBlock,
+                    onDeleteChat = onDeleteChat,
+                    onBlock = onBlock
+                )
             }
             // D-085: only once the automatic retries have run out.
             if (showRetry) {
